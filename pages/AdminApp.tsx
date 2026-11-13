@@ -1,4 +1,5 @@
 import React, { useState, useRef, useMemo, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { useStore, DEFAULT_DAY_CONFIG } from '../context/Store';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { supabaseService } from '../services/supabaseService';
@@ -938,6 +939,7 @@ export const AdminApp: React.FC = () => {
   const [showMissingTenantNotice, setShowMissingTenantNotice] = useState(false);
   const [activeTab, setActiveTabState] = useState<'agenda' | 'clientes' | 'servicos' | 'caixa' | 'configuracoes'>('agenda');
   const [tabDirection, setTabDirection] = useState<number>(0);
+  const mainScrollRef = useRef<HTMLElement>(null);
   const TAB_ORDER: Record<'clientes' | 'servicos' | 'agenda' | 'caixa' | 'configuracoes', number> = {
     clientes: 0,
     servicos: 1,
@@ -945,15 +947,34 @@ export const AdminApp: React.FC = () => {
     caixa: 3,
     configuracoes: 4,
   };
+
+  const scrollSectionToTop = useCallback((behavior: ScrollBehavior = 'instant') => {
+    const mainEl = mainScrollRef.current;
+    if (mainEl) {
+      mainEl.scrollTo?.({ top: 0, behavior });
+      if (behavior === 'instant') mainEl.scrollTop = 0;
+    }
+    const agendaScrollEl = document.querySelector('[data-agenda-scroll="true"]') as HTMLElement | null;
+    if (agendaScrollEl) {
+      agendaScrollEl.scrollTo?.({ top: 0, behavior });
+      if (behavior === 'instant') agendaScrollEl.scrollTop = 0;
+    }
+    window.scrollTo({ top: 0, behavior });
+    if (behavior === 'instant' && document.documentElement) {
+      document.documentElement.scrollTop = 0;
+    }
+  }, []);
+
   const setActiveTab = useCallback((nextTab: 'agenda' | 'clientes' | 'servicos' | 'caixa' | 'configuracoes') => {
     setActiveTabState(prev => {
       if (prev === nextTab) return prev;
+      scrollSectionToTop('instant');
       const prevIdx = TAB_ORDER[prev] ?? 2;
       const nextIdx = TAB_ORDER[nextTab] ?? 2;
       setTabDirection(nextIdx > prevIdx ? 1 : -1);
       return nextTab;
     });
-  }, []);
+  }, [scrollSectionToTop]);
   const [selectedDate, setSelectedDate] = useState(getTodayString());
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
@@ -1019,10 +1040,8 @@ export const AdminApp: React.FC = () => {
   }, [isAuthenticated, isLoading]);
 
   useEffect(() => {
-    if (activeTab === 'agenda') {
-      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-    }
-  }, [activeTab]);
+    scrollSectionToTop('instant');
+  }, [activeTab, scrollSectionToTop]);
 
   const [authInitialView, setAuthInitialView] = useState<'login' | 'register'>('login');
 
@@ -1340,7 +1359,13 @@ export const AdminApp: React.FC = () => {
   return (
     <div className="h-[100dvh] flex flex-col bg-[#1E1B4B] relative overflow-hidden">
       <motion.header 
-        className="sticky top-0 z-[100] h-20 bg-[#1E1B4B] px-6 flex items-center justify-between"
+        className={`sticky top-0 z-[100] bg-[#1E1B4B] flex items-center justify-between ${
+          activeTab === 'agenda'
+            ? 'h-14 px-4 sm:px-6 pt-1'
+            : activeTab === 'caixa'
+              ? 'py-2.5 px-4 sm:px-6'
+              : 'h-20 px-6'
+        }`}
         initial={false}
         animate={{ 
           y: footerVisible ? 0 : -100,
@@ -1356,31 +1381,31 @@ export const AdminApp: React.FC = () => {
               const headerDisplayPhoto = currentStaff?.photo || authContext?.profile?.photo || onboardingState?.profile?.photo || (barberProfile?.photo || undefined);
 
               return (
-                <div className="flex items-center gap-3">
-                  {/* Foto de perfil — maior e com ring colorido */}
+                <div className="flex items-center gap-2.5">
+                  {/* Foto de perfil compacta com ring colorido */}
                   <button
                     onClick={() => setShowProfileModal(true)}
                     className="relative flex-shrink-0"
                   >
-                    <div className="w-12 h-12 rounded-full overflow-hidden border-2 border-secondary/30 shadow-md shadow-secondary/20 bg-surface/80 ">
+                    <div className="w-10 h-10 rounded-full overflow-hidden border-2 border-secondary/30 shadow-md shadow-secondary/20 bg-surface/80 ">
                       {headerDisplayPhoto ? (
                         <img src={headerDisplayPhoto} alt={headerDisplayName}
                           className="w-full h-full object-cover" referrerPolicy="no-referrer" />
                       ) : (
                         <div className="w-full h-full flex items-center justify-center">
-                          <User size={22} className="text-secondary" />
+                          <User size={18} className="text-secondary" />
                         </div>
                       )}
                     </div>
                     {/* Dot de status online */}
-                    <span className="absolute bottom-0.5 right-0.5 w-3 h-3 bg-[#3CB878] rounded-full border-2 border-white " />
+                    <span className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-[#3CB878] rounded-full border-2 border-white " />
                   </button>
-                  {/* Texto em 2 linhas */}
+                  {/* Texto em 2 linhas compacto */}
                   <div className="flex flex-col leading-tight">
-                    <span className="text-[12px] font-normal text-white/65 uppercase tracking-[1.2px]">
+                    <span className="text-[10px] font-normal text-white/65 uppercase tracking-[1.2px] leading-none">
                       {getGreetingOnly()}
                     </span>
-                    <span className="text-[20px] font-bold text-white leading-snug">
+                    <span className="text-[17px] font-bold text-white leading-tight mt-0.5">
                       {headerDisplayName} {getGreetingEmoji()}
                     </span>
                   </div>
@@ -1390,10 +1415,10 @@ export const AdminApp: React.FC = () => {
           ) : (
             <button 
               onClick={() => setActiveTab('agenda')}
-              className="w-10 h-10 rounded-full bg-surface  text-white  flex items-center justify-center hover:bg-primary/40  transition-colors shadow-sm"
+              className={`${activeTab === 'caixa' ? 'w-9 h-9' : 'w-10 h-10'} rounded-full bg-surface text-white flex items-center justify-center hover:bg-primary/40 transition-colors shadow-sm`}
               title="Voltar para Agenda"
             >
-              <ArrowLeft size={20} />
+              <ArrowLeft size={activeTab === 'caixa' ? 18 : 20} />
             </button>
           )}
         </div>
@@ -1424,13 +1449,13 @@ export const AdminApp: React.FC = () => {
         
       </motion.header>
 
-      <main className={`relative flex-1 flex flex-col min-h-0 bg-[#1E1B4B] ${activeTab === 'agenda' ? 'overflow-hidden z-0' : activeTab === 'caixa' ? 'overflow-y-auto' : 'overflow-y-auto pb-[92px]'}`}>
+      <main ref={mainScrollRef} className={`relative flex-1 flex flex-col min-h-0 bg-[#1E1B4B] ${activeTab === 'agenda' ? 'overflow-hidden z-0' : activeTab === 'caixa' ? 'overflow-y-auto overflow-x-hidden' : 'overflow-y-auto overflow-x-hidden pb-[92px]'}`}>
         <motion.div
           key={activeTab}
-          initial={{ opacity: 0, y: 8, x: tabDirection * 6 }}
-          animate={{ opacity: 1, y: 0, x: 0 }}
+          initial={activeTab === 'caixa' ? { opacity: 0 } : { opacity: 0, y: 8, x: tabDirection * 6 }}
+          animate={activeTab === 'caixa' ? { opacity: 1 } : { opacity: 1, y: 0, x: 0 }}
           transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-          className={`flex-1 flex flex-col min-h-0 w-full ${activeTab === 'agenda' ? 'overflow-hidden' : ''}`}
+          className={`flex-1 flex flex-col w-full ${activeTab === 'agenda' ? 'min-h-0 overflow-hidden' : ''}`}
         >
           {activeTab === 'agenda' && (
               <AgendaView 
@@ -1603,7 +1628,11 @@ export const AdminApp: React.FC = () => {
                   <button
                     key={item.id}
                     onClick={() => {
-                      setActiveTab('agenda');
+                      if (isActive) {
+                        scrollSectionToTop('smooth');
+                      } else {
+                        setActiveTab('agenda');
+                      }
                     }}
                     className="flex flex-col items-center justify-start flex-1 h-[64px] transition-transform duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.92]"
                     aria-label={item.ariaLabel}
@@ -1628,8 +1657,12 @@ export const AdminApp: React.FC = () => {
                 <button
                   key={item.id}
                   onClick={() => {
-                    setActiveTab(item.id as any);
-                    if(item.id !== 'clientes') setTargetCustomerPhone(null);
+                    if (isActive) {
+                      scrollSectionToTop('smooth');
+                    } else {
+                      setActiveTab(item.id as any);
+                      if (item.id !== 'clientes') setTargetCustomerPhone(null);
+                    }
                   }}
                   className="flex flex-col items-center justify-center flex-1 h-full min-h-[44px] transition-transform duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.88] active:opacity-75 relative"
                   aria-label={item.ariaLabel}
@@ -1707,23 +1740,25 @@ const AgendaView: React.FC<{
 }> = ({ selectedDate, setSelectedDate, onOpenCustomer, showWeeklyModal, setShowWeeklyModal, onReschedule, onAddInSlot, handleCameraClick, onSuccess, onNavigateToCaixa }) => {
   const { appointments, finishAppointment, revertAppointment, deleteAppointment, blockedSlots, unblockedSlots, toggleSlotAvailability, toggleSlotUnblock, weeklySchedule, markNoShow, toggleWeeklyBreak, fetchAppointmentsByDate, staff, currentStaff, selectedStaffId, setSelectedStaffId, barberProfile, activeTenant, session, userRole } = useStore();
   const [isAgendaSwitching, setIsAgendaSwitching] = useState(false);
-  const isFirstAgendaRender = useRef(true);
   
   // Context Switcher State (Minha agenda vs Equipe)
   const [agendaContext, setAgendaContext] = useState<'mine' | 'team'>('mine');
   const [teamFilter, setTeamFilter] = useState<'all' | string>('all');
   const [showTeamFilterModal, setShowTeamFilterModal] = useState(false);
+  const [showTeamDropdown, setShowTeamDropdown] = useState(false);
   const isTeamMode = agendaContext === 'team';
+  const prevAgendaKeyRef = useRef(`${selectedDate}|${agendaContext}|${teamFilter}`);
 
   useEffect(() => {
     let cancelled = false;
     setViewDate(new Date(selectedDate + 'T12:00:00'));
+    const currentKey = `${selectedDate}|${agendaContext}|${teamFilter}`;
 
-    if (isFirstAgendaRender.current) {
-      isFirstAgendaRender.current = false;
+    if (prevAgendaKeyRef.current === currentKey) {
       fetchAppointmentsByDate(selectedDate);
       return;
     }
+    prevAgendaKeyRef.current = currentKey;
 
     setIsAgendaSwitching(true);
     const minTimer = new Promise(r => setTimeout(r, 170));
@@ -1848,6 +1883,15 @@ const AgendaView: React.FC<{
   }, []);
 
   useEffect(() => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTo?.({ top: 0, behavior: 'instant' });
+      el.scrollTop = 0;
+    }
+    setParallaxOffset(0);
+  }, [selectedDate, agendaContext, teamFilter, activeFilter]);
+
+  useEffect(() => {
     if (showTeamFilterModal) {
       const originalStyle = window.getComputedStyle(document.body).overflow;
       document.body.style.overflow = 'hidden';
@@ -1926,7 +1970,7 @@ const AgendaView: React.FC<{
     const currentMondayStr = currentMonday.toISOString().split('T')[0];
     
     const isCurrentWeek = mondayStr === currentMondayStr;
-    const weekLabel = isCurrentWeek ? "Semana atual" : `${monday.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '')} - ${sunday.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '')}`;
+    const weekLabel = isCurrentWeek ? "SEMANA" : `${monday.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '')} - ${sunday.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '')}`;
     
     return {
       dayCount: dayApts.length,
@@ -2084,7 +2128,7 @@ const AgendaView: React.FC<{
 
   return (
     <div className="flex-1 flex flex-col relative z-0 bg-[#363062] min-h-0">
-      <div className="bg-[#1E1B4B] pt-2 pb-5 px-4 relative z-10 w-full shrink-0">
+      <div className="bg-[#1E1B4B] pt-0.5 pb-3 px-4 relative z-10 w-full shrink-0">
         <motion.div
           {...agendaSwipeHandlers}
           initial={{ opacity: 0 }}
@@ -2092,11 +2136,11 @@ const AgendaView: React.FC<{
           transition={{ duration: 0.18, delay: 0, ease: [0.22, 1, 0.36, 1] }}
           className="overflow-hidden"
         >
-        {/* Integrated Calendar Header */}
+        {/* Integrated Compact Calendar Header */}
         <div className="flex flex-col items-center relative">
-          <div className="flex items-center justify-center w-full relative h-8">
+          <div className="flex items-center justify-center w-full relative h-6">
             {/* Left aligned previous month button (when expanded) */}
-            <div className="absolute left-4">
+            <div className="absolute left-2">
               {isCalendarExpanded && (
                 <button 
                   onClick={() => {
@@ -2106,9 +2150,9 @@ const AgendaView: React.FC<{
                       setViewDate(newDate);
                     }
                   }}
-                  className="p-1.5 text-secondary hover:bg-surface/80 rounded-full transition-colors"
+                  className={`p-1 hover:bg-surface/80 rounded-full transition-colors ${isTeamMode ? 'text-[#8B7CFF]' : 'text-secondary'}`}
                 >
-                  <ChevronLeft size={18} />
+                  <ChevronLeft size={16} />
                 </button>
               )}
             </div>
@@ -2125,21 +2169,21 @@ const AgendaView: React.FC<{
                   setViewMode('days');
                 }
               }}
-              className="flex items-center gap-1.5 px-3 py-1 hover:bg-primary/40 :bg-surface rounded-xl transition-colors z-10"
+              className="flex items-center gap-1 px-2.5 py-0.5 hover:bg-primary/40 rounded-lg transition-colors z-10"
             >
-              <span className="text-[14px] font-bold text-white ">
+              <span className="text-[12px] font-bold text-white/90 tracking-wide">
                 {formatMonthYear(viewDate)}
               </span>
               <motion.div
                 animate={{ rotate: isCalendarExpanded ? 180 : 0 }}
                 transition={{ duration: 0.3 }}
               >
-                <ChevronRight size={14} className="text-secondary rotate-90" />
+                <ChevronRight size={13} className={`${isTeamMode ? 'text-[#8B7CFF]' : 'text-secondary'} rotate-90 transition-colors`} />
               </motion.div>
             </button>
 
             {/* Right aligned next month button OR Hoje button */}
-            <div className="absolute right-4 flex items-center gap-2">
+            <div className="absolute right-2 flex items-center gap-2">
               <AnimatePresence>
                 {!isCalendarExpanded && selectedDate !== getTodayString() && (
                   <motion.button 
@@ -2151,9 +2195,11 @@ const AgendaView: React.FC<{
                       setSelectedDate(getTodayString());
                       setViewDate(new Date(getTodayString() + 'T12:00:00'));
                     }}
-                    className="px-3 h-6 rounded-full bg-secondary text-white text-[10px] font-bold uppercase tracking-widest hover:bg-amber-600 transition-colors flex items-center gap-1.5"
+                    className={`px-2.5 h-5 rounded-full text-white text-[9px] font-bold uppercase tracking-widest transition-colors flex items-center gap-1 ${
+                      isTeamMode ? 'bg-[#8B7CFF] hover:bg-[#7A6AE6]' : 'bg-secondary hover:bg-amber-600'
+                    }`}
                   >
-                    <RotateCcw size={10} strokeWidth={3} />
+                    <RotateCcw size={9} strokeWidth={3} />
                     Hoje
                   </motion.button>
                 )}
@@ -2164,9 +2210,9 @@ const AgendaView: React.FC<{
                     setSlideDirection(1);
                     setViewDate(new Date(viewDate.getFullYear(), viewDate.getMonth() + 1, 1));
                   }}
-                  className="p-1.5 text-secondary hover:bg-surface/80 rounded-full transition-colors"
+                  className={`p-1 hover:bg-surface/80 rounded-full transition-colors ${isTeamMode ? 'text-[#8B7CFF]' : 'text-secondary'}`}
                 >
-                  <ChevronRight size={18} />
+                  <ChevronRight size={16} />
                 </button>
               )}
             </div>
@@ -2297,14 +2343,14 @@ const AgendaView: React.FC<{
           )}
         </AnimatePresence>
 
-        {/* Weekly Selector */}
+        {/* Compact Weekly Selector */}
         {!isCalendarExpanded && (
-          <div className="flex items-center mx-0 mt-2 py-[10px] px-2 rounded-2xl bg-white/[0.08]">
+          <div className="flex items-center mx-0 mt-1 py-1.5 px-1.5 rounded-2xl bg-white/[0.08]">
             <button 
               onClick={() => navigateWeek('prev')}
-              className="w-8 h-10 flex items-center justify-center text-white/50 hover:text-white transition-colors"
+              className="w-7 h-8 flex items-center justify-center text-white/50 hover:text-white transition-colors"
             >
-              <ChevronLeft size={20} />
+              <ChevronLeft size={18} />
             </button>
             
             <AnimatePresence mode="wait">
@@ -2326,7 +2372,7 @@ const AgendaView: React.FC<{
                     <button
                       key={day.dateStr}
                       onClick={() => setSelectedDate(day.dateStr)}
-                      className={`flex-1 flex flex-col items-center justify-center rounded-xl transition-all py-1.5 relative
+                      className={`flex-1 flex flex-col items-center justify-center rounded-xl transition-all py-1 relative
                         ${isSelected 
                           ? (isTeamMode ? 'bg-[#8B7CFF] text-white shadow-[0_0_0_2px_#1E1B4B,0_0_0_4px_#8B7CFF]' : 'bg-secondary text-white shadow-[0_0_0_2px_#1E1B4B,0_0_0_4px_#F99417]') 
                           : isToday 
@@ -2335,17 +2381,17 @@ const AgendaView: React.FC<{
                               ? 'text-white/30 line-through '
                               : 'hover:bg-white/5 text-white/80'}`}
                     >
-                      <span className={`text-[9px] font-bold uppercase tracking-tighter 
+                      <span className={`text-[9px] font-bold uppercase tracking-tighter leading-none
                         ${isSelected ? 'text-white/80' : isToday ? 'text-white/90' : isClosed ? 'line-through' : 'text-white/60'}`}>
                         {day.dayLabel}
                       </span>
-                      <span className={`text-sm font-black flex flex-col items-center
+                      <span className={`text-[13px] font-black flex flex-col items-center leading-tight mt-0.5
                         ${isSelected ? 'text-white' : isToday ? 'text-white' : isClosed ? 'text-white/30 ' : 'text-white '}`}>
                         <span>{day.dayNum}</span>
                         {isToday && <div className={`w-1 h-1 rounded-full mt-0.5 ${isSelected ? 'bg-white' : (isTeamMode ? 'bg-[#8B7CFF]' : 'bg-secondary')}`}></div>}
                       </span>
                       {count > 0 && (
-                        <div className={`absolute -top-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-black bg-white shadow-sm border border-black/5 ${isTeamMode ? 'text-[#8B7CFF]' : 'text-[#F99417]'}`}>
+                        <div className={`absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full flex items-center justify-center text-[8px] font-black bg-white shadow-sm border border-black/5 ${isTeamMode ? 'text-[#8B7CFF]' : 'text-[#F99417]'}`}>
                           {count > 9 ? '9+' : count}
                         </div>
                       )}
@@ -2357,54 +2403,72 @@ const AgendaView: React.FC<{
 
             <button 
               onClick={() => navigateWeek('next')}
-              className="w-8 h-10 flex items-center justify-center text-white/50 hover:text-white transition-colors"
+              className="w-7 h-8 flex items-center justify-center text-white/50 hover:text-white transition-colors"
             >
-              <ChevronRight size={20} />
+              <ChevronRight size={18} />
             </button>
           </div>
         )}
 
-        {/* Context Control Switcher: Minha agenda | Equipe - Only for admin_owner when at least 2 professionals exist (owner + 1) */}
+        {/* Slim Segmented Control Switcher: Minha agenda | Equipe (h-9) com pílula deslizante suave */}
         {userRole === 'admin_owner' && totalTeamCount >= 2 && (
-          <div className={`flex items-center justify-center mx-0 mt-3 p-1 rounded-2xl bg-white/[0.08] border transition-all duration-200 ${
-            isTeamMode 
-              ? 'border-[#8B7CFF]/30 shadow-[0_0_12px_rgba(139,124,255,0.12)]' 
-              : 'border-white/10'
-          }`}>
+          <div className="relative grid grid-cols-2 p-1 bg-[#161F33] border border-white/10 rounded-full w-full items-center mt-2 h-9 overflow-hidden">
+            {/* Indicador deslizante suave */}
+            <motion.div
+              initial={false}
+              animate={{
+                x: agendaContext === 'team' ? '100%' : '0%',
+              }}
+              transition={{
+                type: 'spring',
+                stiffness: 400,
+                damping: 32,
+                mass: 0.8,
+              }}
+              className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-full pointer-events-none transition-colors duration-300 ${
+                agendaContext === 'team'
+                  ? 'bg-[#8B7CFF] shadow-md shadow-[#8B7CFF]/30'
+                  : 'bg-gradient-to-r from-amber-500 to-orange-500 shadow-md shadow-amber-500/20'
+              }`}
+            />
             <button
+              type="button"
               onClick={() => {
                 setAgendaContext('mine');
+                setShowTeamDropdown(false);
               }}
-              className={`w-[153px] h-[31px] px-3 rounded-xl uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shrink-0 ${
+              className={`relative z-10 w-full h-7 rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 bg-transparent ${
                 agendaContext === 'mine'
-                  ? 'bg-[#F99417] text-white shadow-md shadow-[#F99417]/20 scale-[1.02]'
-                  : 'text-white/60 hover:text-white hover:bg-white/5'
+                  ? 'text-white'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <User size={13} />
-              <span className="text-[8px] font-black tracking-wider leading-none">Minha agenda</span>
+              <User className="w-3.5 h-3.5 shrink-0" />
+              <span className="text-[11px] font-bold tracking-wide uppercase whitespace-nowrap leading-none">Minha Agenda</span>
             </button>
             {(() => {
               const totalTeamPendingCount = appointments.filter(a => a.date === selectedDate && a.status === 'pending').length;
               return (
                 <button
+                  type="button"
                   onClick={() => {
                     setAgendaContext('team');
                     setTeamFilter('all');
+                    setShowTeamDropdown(false);
                   }}
-                  className={`w-[153px] h-[31px] px-3 rounded-xl uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shrink-0 ${
+                  className={`relative z-10 w-full h-7 rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 bg-transparent ${
                     agendaContext === 'team'
-                      ? 'bg-[#8B7CFF] text-white shadow-md shadow-[#8B7CFF]/25 scale-[1.02]'
-                      : 'text-white/60 hover:text-white hover:bg-white/5'
+                      ? 'text-white'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <Users size={13} />
-                  <span className="text-[8px] font-black tracking-wider leading-none">Equipe</span>
+                  <Users className="w-3.5 h-3.5 shrink-0" />
+                  <span className="text-[11px] font-bold tracking-wide uppercase whitespace-nowrap leading-none">Equipe</span>
                   {totalTeamPendingCount > 0 && (
-                    <span className={`min-w-[15px] h-[15px] px-1 rounded-full flex items-center justify-center text-[7.5px] font-black shadow-sm ${
+                    <span className={`min-w-[16px] h-[16px] px-1 rounded-full flex items-center justify-center text-[9px] font-black leading-none shadow-sm transition-colors duration-200 ${
                       agendaContext === 'team'
                         ? 'bg-white text-[#8B7CFF]'
-                        : 'bg-white text-[#8B7CFF]'
+                        : 'bg-[#8B7CFF]/20 text-[#8B7CFF] border border-[#8B7CFF]/30'
                     }`}>
                       {totalTeamPendingCount > 99 ? '99+' : totalTeamPendingCount}
                     </span>
@@ -2414,193 +2478,12 @@ const AgendaView: React.FC<{
             })()}
           </div>
         )}
-
-        {/* Staff Filter Selector - Visible ONLY in 'team' mode for admin_owner when team >= 2 */}
-        <AnimatePresence>
-          {userRole === 'admin_owner' && totalTeamCount >= 2 && agendaContext === 'team' && (
-            <motion.div
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              transition={{ duration: 0.25 }}
-              className="overflow-hidden mt-2.5"
-            >
-              {/* MOBILE SELECTOR BAR (sm:hidden) */}
-              <div className="flex sm:hidden items-center gap-2 w-full">
-                {/* 'Todos' Button */}
-                {(() => {
-                  const totalPendingCount = appointments.filter(a => a.date === selectedDate && a.status === 'pending').length;
-                  return (
-                    <button
-                      onClick={() => setTeamFilter('all')}
-                      className={`px-3.5 py-2.5 rounded-2xl text-xs font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shrink-0 min-h-[44px] active:scale-95 ${
-                        teamFilter === 'all'
-                          ? 'bg-[#8B7CFF] text-white shadow-lg shadow-[#8B7CFF]/25 ring-2 ring-[#8B7CFF]/50'
-                          : 'bg-white/10 text-white/80 hover:bg-white/20 border border-white/10'
-                      }`}
-                    >
-                      <Users size={15} />
-                      <span>Todos</span>
-                      {totalPendingCount > 0 && (
-                        <span className={`min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center text-[9px] font-black bg-white shadow-sm ${
-                          isTeamMode ? 'text-[#8B7CFF]' : 'text-[#F99417]'
-                        }`}>
-                          {totalPendingCount > 99 ? '99+' : totalPendingCount}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })()}
-
-                {/* Select Professional Dropdown Button */}
-                <button
-                  onClick={() => setShowTeamFilterModal(true)}
-                  className={`flex-1 px-3.5 py-2.5 rounded-2xl text-xs font-bold tracking-wider transition-all flex items-center justify-between gap-2 min-h-[44px] border active:scale-95 min-w-0 ${
-                    teamFilter !== 'all'
-                      ? 'bg-[#1E1B4B] border-[#8B7CFF] text-white shadow-lg shadow-[#1E1B4B]/50 ring-1 ring-[#8B7CFF]'
-                      : 'bg-white/10 border-white/10 text-white/90 hover:bg-white/20'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0 truncate">
-                    {selectedTeamMember ? (
-                      <>
-                        {(() => {
-                          const tenantOwnerId = activeTenant?.id || barberProfile?.id || session?.user?.id;
-                          const isSelf = (
-                            selectedTeamMember.id === session?.user?.id ||
-                            selectedTeamMember.userId === session?.user?.id
-                          );
-                          const isOwner = (
-                            selectedTeamMember.role === 'admin' || 
-                            selectedTeamMember.role === 'admin_owner' || 
-                            selectedTeamMember.id === tenantOwnerId || 
-                            selectedTeamMember.userId === tenantOwnerId
-                          );
-                          const memberPhoto = selectedTeamMember.photo || (isSelf ? currentStaff?.photo : undefined) || (isOwner ? barberProfile?.photo : undefined);
-                          const memberCount = getStaffAppointmentsCount(selectedTeamMember.id, selectedTeamMember.userId);
-                          return (
-                            <>
-                              {memberPhoto ? (
-                                <img src={memberPhoto} alt={selectedTeamMember.name} className="w-5 h-5 rounded-full object-cover shrink-0 border border-white/20" referrerPolicy="no-referrer" />
-                              ) : (
-                                <div className="w-5 h-5 rounded-full bg-[#8B7CFF] text-white text-[10px] font-black flex items-center justify-center shrink-0">
-                                  {selectedTeamMember.name.charAt(0).toUpperCase()}
-                                </div>
-                              )}
-                              <span className="truncate text-left text-xs font-extrabold text-white">
-                                {formatProfessionalShortName(selectedTeamMember.name)}
-                                {isSelf && <span className="ml-1 text-[#8B7CFF] font-black text-[10px]">(Você)</span>}
-                              </span>
-                              {memberCount > 0 && (
-                                <span className={`min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center text-[9px] font-black bg-white shadow-sm ml-1 ${
-                                  isTeamMode ? 'text-[#8B7CFF]' : 'text-[#F99417]'
-                                }`}>
-                                  {memberCount > 9 ? '9+' : memberCount}
-                                </span>
-                              )}
-                            </>
-                          );
-                        })()}
-                      </>
-                    ) : (
-                      <>
-                        <User size={15} className="text-[#8B7CFF] shrink-0" />
-                        <span className="truncate text-left font-bold text-white">
-                          Profissional
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  <ChevronDown size={16} className="text-[#8B7CFF] shrink-0" />
-                </button>
-              </div>
-
-              {/* DESKTOP CHIPS CAROUSEL (hidden sm:flex) */}
-              <div className="hidden sm:flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
-                {/* 'Todos' Pill */}
-                {(() => {
-                  const totalPendingCount = appointments.filter(a => a.date === selectedDate && a.status === 'pending').length;
-                  return (
-                    <button
-                      onClick={() => setTeamFilter('all')}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider whitespace-nowrap transition-all flex items-center gap-1.5 shrink-0 ${
-                        teamFilter === 'all'
-                          ? 'bg-white text-[#1E1B4B] shadow-md ring-2 ring-[#8B7CFF]'
-                          : 'bg-white/10 text-white/80 hover:bg-white/20'
-                      }`}
-                    >
-                      <Users size={14} />
-                      <span>Todos ({fullStaffList.length})</span>
-                      {totalPendingCount > 0 && (
-                        <span className={`min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center text-[9px] font-black bg-white shadow-sm ${
-                          isTeamMode ? 'text-[#8B7CFF]' : 'text-[#F99417]'
-                        }`}>
-                          {totalPendingCount > 99 ? '99+' : totalPendingCount}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })()}
-
-                {/* Staff Members List */}
-                {fullStaffList.map((member) => {
-                  const isSelected = teamFilter === member.id || teamFilter === member.userId;
-                  const isSelf = (
-                    member.id === session?.user?.id ||
-                    member.userId === session?.user?.id
-                  );
-                  const tenantOwnerId = activeTenant?.id || barberProfile?.id || session?.user?.id;
-                  const isOwner = (
-                    member.role === 'admin' || 
-                    member.role === 'admin_owner' || 
-                    member.id === tenantOwnerId || 
-                    member.userId === tenantOwnerId
-                  );
-
-                  const memberPhoto = member.photo || (isSelf ? currentStaff?.photo : undefined) || (isOwner ? barberProfile?.photo : undefined);
-                  const memberCount = getStaffAppointmentsCount(member.id, member.userId);
-
-                  return (
-                    <button
-                      key={member.id}
-                      onClick={() => setTeamFilter(member.id)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold tracking-wider whitespace-nowrap transition-all flex items-center gap-2 shrink-0 ${
-                        isSelected
-                          ? 'bg-[#1E1B4B] text-white shadow-md ring-2 ring-[#8B7CFF]'
-                          : 'bg-white/10 text-white/80 hover:bg-white/20'
-                      }`}
-                    >
-                      {memberPhoto ? (
-                        <img src={memberPhoto} alt={member.name} className="w-4 h-4 rounded-full object-cover" referrerPolicy="no-referrer" />
-                      ) : (
-                        <div className="w-4 h-4 rounded-full bg-[#8B7CFF] text-white text-[9px] font-bold flex items-center justify-center">
-                          {member.name.charAt(0).toUpperCase()}
-                        </div>
-                      )}
-                      <span>
-                        {member.name}
-                        {isSelf && <span className="ml-1 text-[#8B7CFF] font-black text-[10px]">(Você)</span>}
-                      </span>
-                      {memberCount > 0 && (
-                        <span className={`min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center text-[9px] font-black bg-white shadow-sm ${
-                          isTeamMode ? 'text-[#8B7CFF]' : 'text-[#F99417]'
-                        }`}>
-                          {memberCount > 9 ? '9+' : memberCount}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
         </motion.div>
 
-      {/* Summary Cards (50ms delay, subtle scale + fade) */}
-      <div className="w-full px-4 mt-3 mb-0">
+      {/* Compact Summary Cards ("Hoje" and "Semana Atual") */}
+      <div className="w-full px-0 mt-2 mb-0">
         <div 
-          className="grid grid-cols-2 gap-3 items-stretch max-w-lg mx-auto"
+          className="grid grid-cols-2 gap-2.5 items-stretch max-w-lg mx-auto"
           style={{
             opacity: Math.max(0, 1 - (parallaxOffset / 100)),
             pointerEvents: parallaxOffset > 50 ? 'none' : 'auto',
@@ -2615,26 +2498,34 @@ const AgendaView: React.FC<{
           >
             <button 
               onClick={onNavigateToCaixa}
-              className={`w-full h-full rounded-[14px] py-[12px] px-[14px] flex flex-col justify-between ${
+              className={`w-full h-full rounded-2xl p-3 flex flex-col justify-between ${
                 isTeamMode 
                   ? 'bg-[#8B7CFF] shadow-[0_4px_14px_rgba(139,124,255,0.28)]' 
                   : 'bg-[#F99417] shadow-[0_4px_12px_rgba(0,0,0,0.18)]'
-              } relative overflow-hidden group text-left active:scale-[0.97] transition-transform duration-200 min-h-[82px]`}
+              } relative overflow-hidden group text-left active:scale-[0.97] transition-transform duration-200`}
             >
-              {/* Decoração — círculo grande translúcido */}
-              <div className="absolute -right-6 -top-6 w-32 h-32 rounded-full pointer-events-none"
-                 style={{ background: 'radial-gradient(circle, rgba(255,255,255,0.12) 0%, transparent 70%)' }}
-              />
-              <div className="absolute -right-2 -bottom-8 w-24 h-24 rounded-full pointer-events-none"
-                 style={{ background: 'radial-gradient(circle, rgba(255,255,255,0.08) 0%, transparent 70%)' }}
+              {/* Decoração — círculo translúcido sutil */}
+              <div className="absolute -right-6 -top-6 w-24 h-24 rounded-full pointer-events-none"
+                 style={{ background: 'radial-gradient(circle, rgba(255,255,255,0.14) 0%, transparent 70%)' }}
               />
               
-              <span className="text-[10px] font-semibold text-white/70 uppercase tracking-[1.4px] leading-none mb-1.5 relative z-10">{stats.dayLabel}</span>
-              <div className="flex flex-col relative z-10">
-                <span className="text-[22px] font-extrabold text-white leading-tight">{formatCurrency(stats.dayRevenue)}</span>
-                <span className="text-[11px] text-white/75 leading-none mt-0.5">{stats.dayCount} {stats.dayCount === 1 ? 'atendimento' : 'atendimentos'}</span>
+              {/* Linha 1 (Topo): Label à esquerda + Badge discreto de atendimentos à direita */}
+              <div className="flex items-center justify-between gap-1 w-full relative z-10">
+                <span className="text-[10px] font-bold text-white/80 uppercase tracking-[1px] leading-none truncate">
+                  {stats.dayLabel}
+                </span>
+                <span className="text-[10px] font-bold text-white/95 bg-black/15 px-1.5 py-0.5 rounded-md leading-none shrink-0">
+                  {stats.dayCount} atend.
+                </span>
               </div>
-              <DollarSign size={48} className="text-white/10 absolute right-4 bottom-2 pointer-events-none transition-transform group-hover:scale-110 duration-500" />
+
+              {/* Linha 2 (Base): Valor principal */}
+              <div className="relative z-10 mt-1">
+                <span className="text-lg font-extrabold text-white leading-tight block">
+                  {formatCurrency(stats.dayRevenue)}
+                </span>
+              </div>
+              <DollarSign size={36} className="text-white/10 absolute right-2 bottom-1 pointer-events-none transition-transform group-hover:scale-110 duration-500" />
             </button>
           </motion.div>
 
@@ -2646,14 +2537,25 @@ const AgendaView: React.FC<{
           >
             <button 
               onClick={onNavigateToCaixa}
-              className="w-full h-full bg-white/[0.08] rounded-[14px] py-[12px] px-[14px] flex flex-col justify-between shadow-[0_4px_12px_rgba(0,0,0,0.18)] border border-white/5 relative overflow-hidden group text-left active:scale-[0.97] transition-transform duration-200 min-h-[82px]"
+              className="w-full h-full bg-white/[0.08] rounded-2xl p-3 flex flex-col justify-between shadow-[0_4px_12px_rgba(0,0,0,0.18)] border border-white/5 relative overflow-hidden group text-left active:scale-[0.97] transition-transform duration-200"
             >
-              <span className="text-[10px] font-semibold text-white/70 uppercase tracking-[1.4px] leading-none mb-1.5 relative z-10">{stats.weekLabel}</span>
-              <div className="flex flex-col relative z-10">
-                <span className="text-[22px] font-extrabold text-[#FFFFFF] leading-tight">{formatCurrency(stats.weekRevenue)}</span>
-                <span className="text-[11px] font-normal text-white/75 leading-none mt-0.5">{stats.weekCount} {stats.weekCount === 1 ? 'atendimento' : 'atendimentos'}</span>
+              {/* Linha 1 (Topo): Label à esquerda + Badge discreto de atendimentos à direita */}
+              <div className="flex items-center justify-between gap-1 w-full relative z-10">
+                <span className="text-[10px] font-bold text-white/70 uppercase tracking-tight whitespace-nowrap leading-none">
+                  {stats.weekLabel}
+                </span>
+                <span className="text-[10px] font-bold text-white/80 bg-white/10 px-1.5 py-0.5 rounded-md leading-none shrink-0">
+                  {stats.weekCount} atend.
+                </span>
               </div>
-              <DollarSign size={48} className="text-secondary/5 absolute right-4 bottom-2 pointer-events-none transition-transform group-hover:scale-110 duration-500" />
+
+              {/* Linha 2 (Base): Valor principal */}
+              <div className="relative z-10 mt-1">
+                <span className="text-lg font-extrabold text-[#FFFFFF] leading-tight block">
+                  {formatCurrency(stats.weekRevenue)}
+                </span>
+              </div>
+              <DollarSign size={36} className="text-secondary/5 absolute right-2 bottom-1 pointer-events-none transition-transform group-hover:scale-110 duration-500" />
             </button>
           </motion.div>
         </div>
@@ -2662,6 +2564,7 @@ const AgendaView: React.FC<{
 
       <motion.div 
         ref={scrollRef}
+        data-agenda-scroll="true"
         initial={{ opacity: 0, y: 16 }}
         animate={{ opacity: 1, y: -parallaxOffset }}
         transition={{
@@ -2675,19 +2578,62 @@ const AgendaView: React.FC<{
         }}
         className="flex-1 bg-[#F5F5F8] rounded-t-[28px] mt-0 pt-0 px-4 shadow-[0_-4px_16px_rgba(0,0,0,0.1)] pb-28 relative z-10 min-h-0 overflow-y-auto"
       >
-        <div className="space-y-4">
-        <div className={`sticky top-0 z-20 bg-[#F5F5F8] pt-5 pb-2 -mx-4 px-4 flex items-center relative justify-between gap-2`}>
-          {activeFilter !== 'concluidos' && (
-            <SectionHeader 
-              title={agendaContext === 'mine' ? 'Minha Agenda' : teamFilter === 'all' ? 'Agenda da Equipe' : `Agenda — ${fullStaffList.find(s => s.id === teamFilter || s.userId === teamFilter)?.name || 'Profissional'}`} 
-              count={currentDayAppointments.filter(a => a.status === 'pending').length} 
-              accent={isTeamMode ? "purple" : "blue"} 
-            />
-          )}
+        <div className="space-y-3">
+        <div className="sticky top-0 z-20 bg-[#F5F5F8] pt-3.5 pb-2 -mx-4 px-4 flex items-center relative justify-between gap-2">
+          <motion.div
+            key={agendaContext}
+            initial={{ opacity: 0, x: agendaContext === 'team' ? 12 : -12 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="flex items-center min-w-0"
+          >
+            {agendaContext === 'mine' ? (
+              activeFilter !== 'concluidos' && (
+                <SectionHeader 
+                  title="Minha Agenda" 
+                  count={currentDayAppointments.filter(a => a.status === 'pending').length} 
+                  accent="blue" 
+                />
+              )
+            ) : (
+              <div className="flex items-center min-w-0">
+                <div className="w-1 h-[18px] rounded-sm bg-[#8B7CFF] mr-2 shrink-0" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowTeamDropdown(!showTeamDropdown);
+                    setShowFilterMenu(false);
+                  }}
+                  className="flex items-center gap-1.5 px-2.5 h-8 rounded-full bg-[#8B7CFF]/12 hover:bg-[#8B7CFF]/20 border border-[#8B7CFF]/30 text-[#1E1B4B] transition-all active:scale-95 min-w-0 max-w-[225px] sm:max-w-[280px]"
+                >
+                  {teamFilter === 'all' ? (
+                    <Users size={13} className="text-[#8B7CFF] shrink-0" />
+                  ) : (
+                    <Scissors size={13} className="text-[#8B7CFF] shrink-0" />
+                  )}
+                  <span className="text-[11px] font-extrabold tracking-wide uppercase text-[#1E1B4B] truncate">
+                    {teamFilter === 'all'
+                      ? 'Equipe: Todos'
+                      : `Equipe: ${formatProfessionalShortName(selectedTeamMember?.name || 'Profissional')}`}
+                  </span>
+                  <span className="bg-[#8B7CFF] text-white text-[10px] font-black rounded-full px-1.5 py-0.5 leading-none shrink-0">
+                    {currentDayAppointments.filter(a => a.status === 'pending').length}
+                  </span>
+                  <ChevronDown
+                    size={13}
+                    className={`text-[#8B7CFF] shrink-0 transition-transform duration-200 ${showTeamDropdown ? 'rotate-180' : ''}`}
+                  />
+                </button>
+              </div>
+            )}
+          </motion.div>
           
-          <div className="flex items-center gap-2 ml-auto">
+          <div className="flex items-center gap-2 ml-auto shrink-0">
             <button
-              onClick={() => setShowFilterMenu(!showFilterMenu)}
+              onClick={() => {
+                setShowFilterMenu(!showFilterMenu);
+                setShowTeamDropdown(false);
+              }}
               className={`flex items-center gap-1.5 px-3 h-7 rounded-full text-[11px] font-bold uppercase tracking-widest transition-all ${
                 activeFilter === 'agendados' ? 'bg-[#1E1B4B] text-white shadow-md' :
                 activeFilter === 'livres' ? 'bg-white text-[#1E1B4B] border border-[#1E1B4B] shadow-md' :
@@ -2700,11 +2646,104 @@ const AgendaView: React.FC<{
               {activeFilter !== 'todos' && <X size={11} onClick={(e) => { e.stopPropagation(); setActiveFilter('todos'); }} />}
             </button>
           </div>
+
+          {/* Popover Seletor de Profissional da Equipe (Direto no Cabeçalho Branco) */}
+          {showTeamDropdown && agendaContext === 'team' && (
+            <>
+              <div className="fixed inset-0 z-10" onClick={() => setShowTeamDropdown(false)} />
+              <div className="absolute left-4 top-12 z-30 bg-white rounded-2xl shadow-xl overflow-hidden border border-[#1E1B4B]/10 w-64 max-h-72 overflow-y-auto py-1">
+                {(() => {
+                  const totalPendingCount = appointments.filter(a => a.date === selectedDate && a.status === 'pending').length;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTeamFilter('all');
+                        setShowTeamDropdown(false);
+                      }}
+                      className={`w-full px-3.5 py-2.5 text-left text-[12px] font-bold flex items-center justify-between gap-2 transition-colors ${
+                        teamFilter === 'all' ? 'bg-[#8B7CFF]/10 text-[#1E1B4B]' : 'text-[#1E1B4B] hover:bg-[#F5F5F8]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
+                          teamFilter === 'all' ? 'bg-[#8B7CFF] text-white' : 'bg-[#8B7CFF]/15 text-[#8B7CFF]'
+                        }`}>
+                          <Users size={14} />
+                        </div>
+                        <span className="truncate font-extrabold">Todos da Equipe</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-[#8B7CFF]/15 text-[#8B7CFF]">
+                          {totalPendingCount}
+                        </span>
+                        {teamFilter === 'all' && <Check size={14} className="text-[#8B7CFF]" />}
+                      </div>
+                    </button>
+                  );
+                })()}
+
+                <div className="border-t border-slate-100 my-1" />
+
+                {fullStaffList.map((member) => {
+                  const isSelected = teamFilter === member.id || teamFilter === member.userId;
+                  const isSelf = (
+                    member.id === session?.user?.id ||
+                    member.userId === session?.user?.id
+                  );
+                  const tenantOwnerId = activeTenant?.id || barberProfile?.id || session?.user?.id;
+                  const isOwner = (
+                    member.role === 'admin' || 
+                    member.role === 'admin_owner' || 
+                    member.id === tenantOwnerId || 
+                    member.userId === tenantOwnerId
+                  );
+                  const memberPhoto = member.photo || (isSelf ? currentStaff?.photo : undefined) || (isOwner ? barberProfile?.photo : undefined);
+                  const shortName = formatProfessionalShortName(member.name);
+                  const memberCount = getStaffAppointmentsCount(member.id, member.userId);
+
+                  return (
+                    <button
+                      key={member.id}
+                      type="button"
+                      onClick={() => {
+                        setTeamFilter(member.id);
+                        setShowTeamDropdown(false);
+                      }}
+                      className={`w-full px-3.5 py-2.5 text-left text-[12px] font-semibold flex items-center justify-between gap-2 transition-colors ${
+                        isSelected ? 'bg-[#8B7CFF]/10 text-[#1E1B4B]' : 'text-[#1E1B4B] hover:bg-[#F5F5F8]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {memberPhoto ? (
+                          <img src={memberPhoto} alt={member.name} className="w-7 h-7 rounded-full object-cover shrink-0 border border-slate-200" referrerPolicy="no-referrer" />
+                        ) : (
+                          <div className="w-7 h-7 rounded-full bg-[#8B7CFF] text-white text-[11px] font-black flex items-center justify-center shrink-0">
+                            {member.name.charAt(0).toUpperCase()}
+                          </div>
+                        )}
+                        <span className="truncate font-bold">
+                          {shortName}
+                          {isSelf && <span className="ml-1 text-[#8B7CFF] font-black text-[10px]">(Você)</span>}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                          {memberCount}
+                        </span>
+                        {isSelected && <Check size={14} className="text-[#8B7CFF]" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
           
           {showFilterMenu && (
             <>
               <div className="fixed inset-0 z-10" onClick={() => setShowFilterMenu(false)} />
-              <div className="absolute right-4 top-14 z-20 bg-white rounded-2xl shadow-xl overflow-hidden border border-[#1E1B4B]/10 w-44">
+              <div className="absolute right-4 top-12 z-30 bg-white rounded-2xl shadow-xl overflow-hidden border border-[#1E1B4B]/10 w-44">
                 {[
                   { value: 'todos', label: 'Todos' },
                   { value: 'agendados', label: 'Agendados' },
@@ -2764,7 +2803,13 @@ const AgendaView: React.FC<{
                 <p className="text-title  font-bold text-sm uppercase tracking-widest">Fechado hoje</p>
             </div>
         ) : (
-            <div className="grid grid-cols-1 gap-3">
+            <motion.div
+                key={`agenda-slots-${agendaContext}`}
+                initial={{ opacity: 0, x: agendaContext === 'team' ? 14 : -14 }}
+                animate={{ opacity: 1, x: 0 }}
+                transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                className="grid grid-cols-1 gap-3"
+            >
                 {activeSlots.length === 0 && dayConfig?.isOpen && currentDayAppointments.filter(a => a.status === 'pending').length === 0 && (
                   <div className="py-10 flex flex-col items-center gap-3 text-center">
                     <div className="w-12 h-12 rounded-full bg-[#1E1B4B]/10 flex items-center justify-center">
@@ -3236,7 +3281,7 @@ const AgendaView: React.FC<{
                         </div>
                     );
                 })}
-            </div>
+            </motion.div>
         )}
 
         {/* Exceptional Slot - Compact Style */}
@@ -5360,6 +5405,15 @@ const CustomersView: React.FC<{
     }
   }, [initialPhone, customers, clearInitial]);
 
+  React.useEffect(() => {
+    const mainEl = document.querySelector('main');
+    if (mainEl) {
+      mainEl.scrollTo?.({ top: 0, behavior: 'instant' });
+      mainEl.scrollTop = 0;
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [selectedPhone]);
+
   if (liveCustomer) return (
     <CustomerDetail 
       customer={liveCustomer} 
@@ -5389,7 +5443,7 @@ const CustomersView: React.FC<{
   });
 
   return (
-    <div className="px-4 pt-5 pb-24 space-y-4 relative">
+    <div className="px-4 pt-5 pb-24 space-y-4 relative min-h-full flex-1">
       <motion.div
         initial={{ opacity: 0, y: 4 }}
         animate={{ opacity: 1, y: 0 }}
@@ -5489,16 +5543,19 @@ const CustomersView: React.FC<{
         </div>
       )}
 
-      {/* FAB */}
-      <motion.button 
-        initial={{ opacity: 0, scale: 0.8 }}
-        animate={{ opacity: 0.85, scale: 1 }}
-        transition={{ duration: 0.22, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
-        onClick={onAddCustomer}
-        className="fixed bottom-24 right-6 w-14 h-14 bg-secondary text-white rounded-full shadow-2xl flex items-center justify-center hover:bg-secondary active:scale-90 transition-transform z-50 pointer-events-auto"
-      >
-        <Plus size={28} strokeWidth={3} />
-      </motion.button>
+      {/* FAB renderizado fora do container com transform para posicionamento fixed estável */}
+      {typeof document !== 'undefined' && createPortal(
+        <motion.button 
+          initial={{ opacity: 0, scale: 0.8 }}
+          animate={{ opacity: 0.85, scale: 1 }}
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+          onClick={onAddCustomer}
+          className="fixed bottom-24 right-5 z-40 w-14 h-14 bg-secondary text-white rounded-full shadow-2xl flex items-center justify-center hover:bg-secondary active:scale-90 transition-transform pointer-events-auto"
+        >
+          <Plus size={28} strokeWidth={3} />
+        </motion.button>,
+        document.body
+      )}
     </div>
   );
 };
@@ -6684,17 +6741,26 @@ const ReportsView: React.FC = () => {
                   dy={10}
                 />
                 <Tooltip 
-                  cursor={{ fill: "#8683A1" }}
-                  contentStyle={{ 
-                    borderRadius: '12px', border: 'none', 
-                    backgroundColor: "#2D2856", 
-                    boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)',
-                    color: "#ffffff", fontSize: '11px', fontWeight: 700
+                  cursor={{ fill: 'rgba(245, 158, 11, 0.08)', radius: 6 }}
+                  content={({ active, payload, label }) => {
+                    if (!active || !payload || !payload.length) return null;
+                    const count = Number(payload[0]?.value ?? 0);
+                    return (
+                      <div className="bg-[#0F1E35]/95 backdrop-blur-md border border-amber-500/30 rounded-xl px-3 py-2 shadow-xl pointer-events-none">
+                        {label && <p className="text-[11px] font-medium text-slate-400 mb-0.5">{label}</p>}
+                        <p className="text-sm font-bold text-white">
+                          {count} {count === 1 ? 'atendimento' : 'atendimentos'}
+                        </p>
+                      </div>
+                    );
                   }}
-                  formatter={(value: number) => [`${value} atendimentos`, '']}
-                  labelStyle={{ display: 'none' }}
                 />
-                <Bar dataKey="value" radius={[4, 4, 0, 0]} barSize={24}>
+                <Bar
+                  dataKey="value"
+                  radius={[4, 4, 0, 0]}
+                  barSize={24}
+                  activeBar={{ fill: '#F59E0B', stroke: '#FBBF24', strokeWidth: 1 }}
+                >
                   {stats.chartData.map((entry, index) => {
                     const max = Math.max(...stats.chartData.map(d => d.value));
                     const isMax = entry.value === max && max > 0;

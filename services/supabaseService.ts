@@ -2629,8 +2629,30 @@ export const supabaseService = {
         }
       };
 
-      // 1. Salvar a grade base em staff_availability via RPC transacional atômica (passando breaks: [] para que
-      // a RPC legada no banco não falhe em weekly_breaks antes da mesclagem de intervalos)
+      // 1. Tentar salvar a grade completa (incluindo breaks) via RPC transacional SECURITY DEFINER
+      const rpcPayloadWithBreaks = availabilities.map(a => ({
+        day_of_week: a.dayOfWeek,
+        start_time: normalizeTime(a.startTime),
+        end_time: normalizeTime(a.endTime),
+        is_open: a.isOpen,
+        breaks: a.isOpen
+          ? Array.from(new Set((a.breaks || []).map((b: string) => normalizeTime(b)).filter(Boolean)))
+          : []
+      }));
+
+      const { data: rpcWithBreaksRes, error: rpcWithBreaksErr } = await supabase.rpc('save_staff_schedule_atomic', {
+        p_barbershop_id: targetShopId,
+        p_staff_id: staffId,
+        p_schedule: rpcPayloadWithBreaks
+      });
+
+      if (!rpcWithBreaksErr && rpcWithBreaksRes && rpcWithBreaksRes.success === true) {
+        await syncBreaksWithUserId();
+        saveLocalAvailabilityCache();
+        return;
+      }
+
+      // 1b. Fallback para RPC legada passando breaks: [] + sincronização complementar
       const rpcPayloadWithoutBreaks = availabilities.map(a => ({
         day_of_week: a.dayOfWeek,
         start_time: normalizeTime(a.startTime),

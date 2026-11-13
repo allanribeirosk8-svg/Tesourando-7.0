@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Wallet, 
   Smile, 
@@ -33,7 +34,10 @@ import {
   User,
   Shield,
   Calendar,
-  Percent
+  Percent,
+  Search,
+  X,
+  Check
 } from 'lucide-react';
 import { 
   BarChart, 
@@ -53,11 +57,110 @@ import { formatCurrency, getAvatarColor, getInitials } from '../utils/helpers';
 import { Transaction } from '../types';
 import { useSwipe } from '../hooks/useSwipe';
 
+const loadedFinanceRanges = new Set<string>();
+
 const formatShortName = (fullName: string): string => {
   if (!fullName) return '';
   const parts = fullName.trim().split(/\s+/);
   if (parts.length === 1) return parts[0];
   return `${parts[0]} ${parts[parts.length - 1].charAt(0)}.`;
+};
+
+const MESES_EXTENSO: Record<string, string> = {
+  Jan: 'Janeiro',
+  Fev: 'Fevereiro',
+  Mar: 'Março',
+  Abr: 'Abril',
+  Mai: 'Maio',
+  Jun: 'Junho',
+  Jul: 'Julho',
+  Ago: 'Agosto',
+  Set: 'Setembro',
+  Out: 'Outubro',
+  Nov: 'Novembro',
+  Dez: 'Dezembro',
+};
+
+const DIAS_EXTENSO: Record<string, string> = {
+  Dom: 'Domingo',
+  Seg: 'Segunda-feira',
+  Ter: 'Terça-feira',
+  Qua: 'Quarta-feira',
+  Qui: 'Quinta-feira',
+  Sex: 'Sexta-feira',
+  Sáb: 'Sábado',
+  Sab: 'Sábado',
+};
+
+const formatTooltipHeaderLabel = (rawLabel: string, payloadItem?: any): string => {
+  if (payloadItem?.fullLabel) return payloadItem.fullLabel;
+  if (!rawLabel) return '';
+  if (MESES_EXTENSO[rawLabel]) return MESES_EXTENSO[rawLabel];
+  if (DIAS_EXTENSO[rawLabel]) return DIAS_EXTENSO[rawLabel];
+  if (/^S\d+$/.test(rawLabel)) return `Semana ${rawLabel.slice(1)}`;
+  if (/^\d{1,2}h$/.test(rawLabel)) return `Às ${rawLabel.replace('h', '').padStart(2, '0')}:00`;
+  if (/^\d{2}\/\d{2}$/.test(rawLabel)) {
+    const [d, m] = rawLabel.split('/').map(Number);
+    const mesesCurto = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+    if (m >= 1 && m <= 12) return `${d} de ${mesesCurto[m - 1]}`;
+  }
+  return rawLabel;
+};
+
+const CustomChartTooltip: React.FC<{
+  active?: boolean;
+  payload?: any[];
+  label?: string;
+  mode: 'appointments' | 'currency' | 'staff-comparison';
+}> = ({ active, payload, label, mode }) => {
+  if (!active || !payload || payload.length === 0) return null;
+  const dataPoint = payload[0]?.payload;
+  const headerText = formatTooltipHeaderLabel(String(label ?? ''), dataPoint);
+
+  return (
+    <div className="bg-[#0F1E35]/95 backdrop-blur-md border border-amber-500/30 rounded-xl px-3 py-2 shadow-xl pointer-events-none">
+      {headerText && (
+        <p className="text-[11px] font-medium text-slate-400 mb-0.5">
+          {headerText}
+        </p>
+      )}
+      {mode === 'appointments' && (() => {
+        const count = Number(payload[0]?.value ?? 0);
+        return (
+          <p className="text-sm font-bold text-white">
+            {count} {count === 1 ? 'atendimento' : 'atendimentos'}
+          </p>
+        );
+      })()}
+      {mode === 'currency' && (() => {
+        const receitaVal = dataPoint?.receita !== undefined ? Number(dataPoint.receita) : Number(payload[0]?.value ?? 0);
+        const countVal = dataPoint?.count !== undefined ? Number(dataPoint.count) : null;
+        return (
+          <div className="flex flex-col">
+            <p className="text-sm font-bold text-white">
+              {formatCurrency(receitaVal)}
+            </p>
+            {countVal !== null && (
+              <p className="text-[11px] font-medium text-amber-400/90">
+                {countVal} {countVal === 1 ? 'atendimento' : 'atendimentos'}
+              </p>
+            )}
+          </div>
+        );
+      })()}
+      {mode === 'staff-comparison' && (
+        <div className="space-y-0.5">
+          {payload.map((entry: any, idx: number) => (
+            <p key={idx} className="text-sm font-bold text-white flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: entry.color || '#F59E0B' }} />
+              <span className="text-[11px] font-medium text-slate-300">{entry.name}:</span>
+              <span>{formatCurrency(Number(entry.value ?? 0))}</span>
+            </p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 };
 
 export const CaixaView: React.FC = () => {
@@ -85,6 +188,9 @@ export const CaixaView: React.FC = () => {
   const [relatoriosSubTab, setRelatoriosSubTab] = useState<'diagnostico' | 'clientes' | 'servicos' | 'agenda'>(() => isAdmin ? 'diagnostico' : 'servicos');
   const [selectedStaffForCommission, setSelectedStaffForCommission] = useState<any | null>(null);
   const [commissionPaymentSuccess, setCommissionPaymentSuccess] = useState<string | null>(null);
+  const [confirmingCommissionStaffId, setConfirmingCommissionStaffId] = useState<string | null>(null);
+  const [payingCommissionStaffId, setPayingCommissionStaffId] = useState<string | null>(null);
+  const [localPaidCommissions, setLocalPaidCommissions] = useState<Record<string, number>>({});
 
   // Estados para as Recomendações Operacionais Acionáveis
   const [selectedRecAction, setSelectedRecAction] = useState<any | null>(null);
@@ -121,6 +227,8 @@ export const CaixaView: React.FC = () => {
   const [showAllInativos, setShowAllInativos] = useState(false);
   const [entradasExpanded, setEntradasExpanded] = useState(false);
   const [filtroExtrato, setFiltroExtrato] = useState<'todas' | 'entradas' | 'saidas'>('todas');
+  const [extratoSearch, setExtratoSearch] = useState('');
+  const [visibleExtratoCount, setVisibleExtratoCount] = useState(20);
 
   // Controle de Nível e Escopo Financeiro
   const loggedInStaff = useMemo(() => {
@@ -207,22 +315,75 @@ export const CaixaView: React.FC = () => {
   }, [periodo, selectedDate]);
 
   const [isFinanceLoading, setIsFinanceLoading] = useState(false);
-  const isFirstFinanceRender = React.useRef(true);
+  const prevFinanceRangeRef = React.useRef(`${dateRange.start}_${dateRange.end}`);
+  const financeScrollRef = React.useRef<HTMLDivElement>(null);
+
+  const resetFinanceScroll = React.useCallback((behavior: ScrollBehavior = 'instant') => {
+    const applyReset = () => {
+      const el = financeScrollRef.current;
+      if (el) {
+        el.scrollTo?.({ top: 0, behavior });
+        if (behavior === 'instant') el.scrollTop = 0;
+
+        const mainEl = el.closest('main');
+        if (mainEl) {
+          mainEl.scrollTo?.({ top: 0, behavior });
+          if (behavior === 'instant') mainEl.scrollTop = 0;
+        }
+
+        const scrollAncestor = el.closest('.overflow-y-auto') as HTMLElement | null;
+        if (scrollAncestor && scrollAncestor !== mainEl) {
+          scrollAncestor.scrollTo?.({ top: 0, behavior });
+          if (behavior === 'instant') scrollAncestor.scrollTop = 0;
+        }
+      }
+      window.scrollTo({ top: 0, behavior });
+      if (behavior === 'instant' && document.documentElement) {
+        document.documentElement.scrollTop = 0;
+      }
+    };
+
+    applyReset();
+    if (behavior === 'instant') {
+      requestAnimationFrame(applyReset);
+    }
+  }, []);
+
+  useEffect(() => {
+    resetFinanceScroll('instant');
+    setVisibleExtratoCount(20);
+    setConfirmingCommissionStaffId(null);
+  }, [
+    activeTab,
+    relatoriosSubTab,
+    selectedStaffForCommission,
+    financeScope,
+    selectedStaffScopeId,
+    periodo,
+    dateRange.start,
+    filtroExtrato,
+    resetFinanceScroll
+  ]);
 
   useEffect(() => {
     let cancelled = false;
-    if (isFirstFinanceRender.current) {
-      isFirstFinanceRender.current = false;
+    const rangeKey = `${dateRange.start}_${dateRange.end}`;
+    const isInitialMount = prevFinanceRangeRef.current === rangeKey;
+    prevFinanceRangeRef.current = rangeKey;
+
+    if (isInitialMount || loadedFinanceRanges.has(rangeKey)) {
+      loadedFinanceRanges.add(rangeKey);
       Promise.resolve(loadTransactions(dateRange.start, dateRange.end)).catch(() => {});
       return;
     }
 
     setIsFinanceLoading(true);
-    const minWait = new Promise(resolve => setTimeout(resolve, 160));
+    const minWait = new Promise(resolve => setTimeout(resolve, 150));
     Promise.all([
       Promise.resolve(loadTransactions(dateRange.start, dateRange.end)).catch(() => {}),
       minWait
     ]).finally(() => {
+      loadedFinanceRanges.add(rangeKey);
       if (!cancelled) setIsFinanceLoading(false);
     });
 
@@ -704,6 +865,7 @@ export const CaixaView: React.FC = () => {
         const diasSemana = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 
         const contagemDOW = [0, 0, 0, 0, 0, 0, 0];
+        const receitaDOW = [0, 0, 0, 0, 0, 0, 0];
         const totalDias = [0, 0, 0, 0, 0, 0, 0];
 
         const d = new Date(noventa);
@@ -717,6 +879,7 @@ export const CaixaView: React.FC = () => {
           .forEach(a => {
             const dow = new Date(a.date + 'T12:00:00').getDay();
             contagemDOW[dow]++;
+            receitaDOW[dow] += a.price || 0;
           });
 
         const currentDOW = selectedDate.getDay();
@@ -724,7 +887,7 @@ export const CaixaView: React.FC = () => {
         return diasSemana.map((label, i) => ({
           label,
           count: totalDias[i] > 0 ? parseFloat((contagemDOW[i] / totalDias[i] * 7).toFixed(1)) : 0,
-          receita: 0,
+          receita: totalDias[i] > 0 ? receitaDOW[i] / totalDias[i] : 0,
           isSelected: i === currentDOW,
         }));
       }
@@ -749,48 +912,38 @@ export const CaixaView: React.FC = () => {
                 <ChevronDown className={`w-4 h-4 text-[#6B7280] transition-transform ${entradasExpanded ? 'rotate-180' : ''}`} />
               </span>
             </div>
-            {isFinanceLoading ? (
-              <span className="h-5 w-24 rounded-md bg-slate-200 animate-pulse inline-block" />
-            ) : (
-              <span className="text-green-600 font-semibold text-sm">{formatCurrency(faturamento)}</span>
-            )}
+            <span className={`text-green-600 font-semibold text-sm leading-5 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+              {formatCurrency(faturamento)}
+            </span>
           </div>
 
           {/* Breakdown expansível */}
           {entradasExpanded && (
             <div className="pl-11 pb-2 pt-2 space-y-1">
-              <div className="flex justify-between text-sm text-[#6B7280]">
+              <div className="flex justify-between items-center text-sm text-[#6B7280] h-5">
                 <span>✂️ Atendimentos</span>
-                {isFinanceLoading ? (
-                  <span className="h-4 w-20 rounded bg-slate-200 animate-pulse inline-block" />
-                ) : (
-                  <span className="text-green-600">{formatCurrency(totalAtendimentosValor)}</span>
-                )}
+                <span className={`text-green-600 leading-5 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                  {formatCurrency(totalAtendimentosValor)}
+                </span>
               </div>
-              <div className="flex justify-between text-sm text-[#6B7280]">
+              <div className="flex justify-between items-center text-sm text-[#6B7280] h-5">
                 <span>🤝 Gorjeta</span>
-                {isFinanceLoading ? (
-                  <span className="h-4 w-16 rounded bg-slate-200 animate-pulse inline-block" />
-                ) : (
-                  <span className="text-green-600">{formatCurrency(totalGorjetas)}</span>
-                )}
+                <span className={`text-green-600 leading-5 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                  {formatCurrency(totalGorjetas)}
+                </span>
               </div>
-              <div className="flex justify-between text-sm text-[#6B7280]">
+              <div className="flex justify-between items-center text-sm text-[#6B7280] h-5">
                 <span>🛍️ Produto</span>
-                {isFinanceLoading ? (
-                  <span className="h-4 w-16 rounded bg-slate-200 animate-pulse inline-block" />
-                ) : (
-                  <span className="text-green-600">{formatCurrency(totalProdutos)}</span>
-                )}
+                <span className={`text-green-600 leading-5 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                  {formatCurrency(totalProdutos)}
+                </span>
               </div>
               {totalOutros > 0 && (
-                <div className="flex justify-between text-sm text-[#6B7280]">
+                <div className="flex justify-between items-center text-sm text-[#6B7280] h-5">
                   <span>📦 Outros</span>
-                  {isFinanceLoading ? (
-                    <span className="h-4 w-16 rounded bg-slate-200 animate-pulse inline-block" />
-                  ) : (
-                    <span className="text-green-600">{formatCurrency(totalOutros)}</span>
-                  )}
+                  <span className={`text-green-600 leading-5 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                    {formatCurrency(totalOutros)}
+                  </span>
                 </div>
               )}
             </div>
@@ -806,28 +959,22 @@ export const CaixaView: React.FC = () => {
                   </div>
                   <span className="text-[#1E1B4B] font-medium text-sm">Saídas</span>
                 </div>
-                {isFinanceLoading ? (
-                  <span className="h-5 w-20 rounded-md bg-slate-200 animate-pulse inline-block" />
-                ) : (
-                  <span className="text-red-500 font-semibold text-sm">{formatCurrency(expenseTotal)}</span>
-                )}
+                <span className={`text-red-500 font-semibold text-sm leading-5 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                  {formatCurrency(expenseTotal)}
+                </span>
               </div>
               
               {/* Saldo */}
               <div className="flex items-center justify-between pt-3">
                 <span className="text-[#1E1B4B] font-semibold text-base">Saldo {periodo === 'mes' ? 'do mês' : 'do período'}</span>
                 <div className="flex flex-col items-end gap-1">
-                  {isFinanceLoading ? (
-                    <span className="h-6 w-28 rounded-md bg-slate-200 animate-pulse inline-block" />
-                  ) : (
-                    <>
-                      <span className={`font-black text-lg ${lucroEstimado >= 0 ? 'text-green-600' : 'text-red-500'}`}>{formatCurrency(lucroEstimado)}</span>
-                      {lucroDiff !== null && (
-                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${lucroDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-600'}`}>
-                          {lucroDiff >= 0 ? '↑' : '↓'} {lucroDiff >= 0 ? '+' : ''}{lucroDiff.toFixed(1)}% vs {periodo === 'mes' ? 'mês anterior' : 'período anterior'}
-                        </span>
-                      )}
-                    </>
+                  <span className={`font-black text-lg leading-7 bg-transparent transition-opacity duration-150 ${lucroEstimado >= 0 ? 'text-green-600' : 'text-red-500'} ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                    {formatCurrency(lucroEstimado)}
+                  </span>
+                  {lucroDiff !== null && (
+                    <span className={`text-[10px] font-black px-2 py-0.5 rounded-full transition-opacity duration-150 ${lucroDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-600'} ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                      {lucroDiff >= 0 ? '↑' : '↓'} {lucroDiff >= 0 ? '+' : ''}{lucroDiff.toFixed(1)}% vs {periodo === 'mes' ? 'mês anterior' : 'período anterior'}
+                    </span>
                   )}
                 </div>
               </div>
@@ -851,23 +998,17 @@ export const CaixaView: React.FC = () => {
                           Comissão {taxa > 0 ? `(${taxa}%)` : ''}
                         </span>
                       </div>
-                      {isFinanceLoading ? (
-                        <span className="h-5 w-20 rounded-md bg-slate-200 animate-pulse inline-block" />
-                      ) : (
-                        <span className="text-indigo-600 font-semibold text-sm">{formatCurrency(valorComissao)}</span>
-                      )}
+                      <span className={`text-indigo-600 font-semibold text-sm leading-5 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                        {formatCurrency(valorComissao)}
+                      </span>
                     </div>
 
                     <div className="flex items-center justify-between pt-3">
                       <span className="text-[#1E1B4B] font-semibold text-base">Total Estimado</span>
                       <div className="flex flex-col items-end gap-1">
-                        {isFinanceLoading ? (
-                          <span className="h-6 w-28 rounded-md bg-slate-200 animate-pulse inline-block" />
-                        ) : (
-                          <span className="font-black text-lg text-emerald-600">
-                            {formatCurrency(totalReceber)}
-                          </span>
-                        )}
+                        <span className={`font-black text-lg leading-7 text-emerald-600 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+                          {formatCurrency(totalReceber)}
+                        </span>
                         <span className="text-[11px] text-[#6B7280]">comissão + gorjetas</span>
                       </div>
                     </div>
@@ -883,41 +1024,31 @@ export const CaixaView: React.FC = () => {
           {/* Linha 1 — Atendimentos + badge inline */}
           <div className="flex items-center justify-between py-2 border-b border-black/[0.06]">
             <span className="text-[#1E1B4B] font-medium">✂️ Atendimentos</span>
-            {isFinanceLoading ? (
-              <span className="h-5 w-16 rounded-md bg-slate-200 animate-pulse inline-block" />
-            ) : (
-              <div className="flex items-center gap-2">
-                <span className="text-[#1E1B4B] font-bold">{totalAtendimentosMes}</span>
-                <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${Number(variacaoAtendimentos) >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-600'}`}>
-                  {Number(variacaoAtendimentos) >= 0 ? '↑' : '↓'} {Number(variacaoAtendimentos) >= 0 ? '+' : ''}{variacaoAtendimentos}%
-                </span>
-              </div>
-            )}
+            <div className={`flex items-center gap-2 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+              <span className="text-[#1E1B4B] font-bold bg-transparent">{totalAtendimentosMes}</span>
+              <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${Number(variacaoAtendimentos) >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-600'}`}>
+                {Number(variacaoAtendimentos) >= 0 ? '↑' : '↓'} {Number(variacaoAtendimentos) >= 0 ? '+' : ''}{variacaoAtendimentos}%
+              </span>
+            </div>
           </div>
           {/* Linha 2 — Ticket médio */}
           <div className="flex items-center justify-between py-2 border-b border-black/[0.06]">
             <span className="text-[#1E1B4B] font-medium">💰 Ticket médio</span>
-            {isFinanceLoading ? (
-              <span className="h-5 w-20 rounded-md bg-slate-200 animate-pulse inline-block" />
-            ) : (
-              <span className="text-green-600 font-semibold">{formatCurrency(ticketMedio)}</span>
-            )}
+            <span className={`text-green-600 font-semibold bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+              {formatCurrency(ticketMedio)}
+            </span>
           </div>
           {/* Linha 3 — Faltas */}
           <div className="flex items-center justify-between pt-2">
             <span className="text-[#1E1B4B] font-medium">⚠️ Faltas</span>
-            {isFinanceLoading ? (
-              <span className="h-5 w-12 rounded-md bg-slate-200 animate-pulse inline-block" />
-            ) : (
-              <div className="flex items-center gap-2">
-                <span className="text-[#1E1B4B] font-bold">{totalFaltas}</span>
-                {(ticketMedio > 0 && totalFaltas > 0) && (
-                  <span className="bg-red-100 text-red-600 font-black text-[10px] px-2 py-0.5 rounded-full">
-                    - {formatCurrency(valorPerdidoFaltas)}
-                  </span>
-                )}
-              </div>
-            )}
+            <div className={`flex items-center gap-2 bg-transparent transition-opacity duration-150 ${isFinanceLoading ? 'animate-pulse opacity-40' : 'opacity-100'}`}>
+              <span className="text-[#1E1B4B] font-bold bg-transparent">{totalFaltas}</span>
+              {(ticketMedio > 0 && totalFaltas > 0) && (
+                <span className="bg-red-100 text-red-600 font-black text-[10px] px-2 py-0.5 rounded-full">
+                  - {formatCurrency(valorPerdidoFaltas)}
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
@@ -948,12 +1079,15 @@ export const CaixaView: React.FC = () => {
             <BarChart data={chartData} margin={{ top: 4, right: 4, left: -20, bottom: 0 }}>
               <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#8A98A8' }} axisLine={false} tickLine={false} />
               <YAxis tick={{ fontSize: 10, fill: '#8A98A8' }} axisLine={false} tickLine={false} allowDecimals={false} />
-              <Tooltip 
-                contentStyle={{ borderRadius: 12, border: 'none', fontSize: 12 }}
-                formatter={(value: number) => [value, 'Atendimentos']}
-                labelFormatter={(label) => `Período: ${label}`}
+              <Tooltip
+                cursor={{ fill: 'rgba(245, 158, 11, 0.08)', radius: 6 }}
+                content={<CustomChartTooltip mode="appointments" />}
               />
-              <Bar dataKey="value" radius={[6, 6, 0, 0]}>
+              <Bar
+                dataKey="value"
+                radius={[6, 6, 0, 0]}
+                activeBar={{ fill: '#F59E0B', stroke: '#FBBF24', strokeWidth: 1 }}
+              >
                 {chartData.map((d, i) => (
                   <Cell key={i} fill="#F99417" fillOpacity={d.value === maxChart ? 1 : 0.3} />
                 ))}
@@ -986,18 +1120,14 @@ export const CaixaView: React.FC = () => {
                   allowDecimals={periodo === 'dia'}
                 />
                 <Tooltip
-                  contentStyle={{ borderRadius: 12, border: 'none', fontSize: 12 }}
-                  formatter={(value: number, name: string, props: any) => {
-                    const item = props.payload;
-                    if (periodo === 'dia') return [`${value} atend./semana (média)`, ''];
-                    return [
-                      `${value} atend.${item.receita > 0 ? ` · ${formatCurrency(item.receita)}` : ''}`,
-                      ''
-                    ];
-                  }}
-                  labelFormatter={(label) => label}
+                  cursor={{ fill: 'rgba(245, 158, 11, 0.08)', radius: 6 }}
+                  content={<CustomChartTooltip mode="currency" />}
                 />
-                <Bar dataKey="count" radius={[6, 6, 0, 0]}>
+                <Bar
+                  dataKey="count"
+                  radius={[6, 6, 0, 0]}
+                  activeBar={{ fill: '#F59E0B', stroke: '#FBBF24', strokeWidth: 1 }}
+                >
                   {historicData.map((d, i) => (
                     <Cell
                       key={i}
@@ -1054,25 +1184,69 @@ export const CaixaView: React.FC = () => {
     return labels[cat] || (cat === 'appointment' ? 'Atendimento' : (cat || 'Outro'));
   };
 
+  const formatExtratoDateHeader = (dateStr: string): string => {
+    if (!dateStr) return '';
+    const today = new Date();
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const todayStr = fmt(today);
+    const yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    const yesterdayStr = fmt(yesterday);
+
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const mesesCurto = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+    const mesesExtenso = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+
+    if (dateStr === todayStr) {
+      return `Hoje, ${String(d).padStart(2, '0')} ${mesesCurto[(m || 1) - 1]}`;
+    }
+    if (dateStr === yesterdayStr) {
+      return `Ontem, ${String(d).padStart(2, '0')} ${mesesCurto[(m || 1) - 1]}`;
+    }
+    if (y !== today.getFullYear()) {
+      return `${String(d).padStart(2, '0')} de ${mesesExtenso[(m || 1) - 1]} de ${y}`;
+    }
+    return `${String(d).padStart(2, '0')} de ${mesesExtenso[(m || 1) - 1]}`;
+  };
+
   const renderExtrato = () => {
     const extratoItems = (() => {
-      // Atendimentos concluídos como entradas
-      const fromApts = completedApts.map(a => ({
-        id: `apt-${a.id}`,
-        type: 'income' as const,
-        category: 'appointment' as string,
-        description: `${a.service} — ${a.clientName}`,
-        amount: a.price || 0,
-        date: a.date.split('T')[0],
-        isAppointment: true,
-        time: a.time,
-        staffId: a.staffId || a.barberId,
-      }));
-      // Transações manuais automáticas geradas por atendimentos
+      // Atendimentos concluídos estritamente no período selecionado
+      const fromApts = completedApts
+        .filter(a => {
+          const d = (a.date || '').split('T')[0];
+          return d >= dateRange.start && d <= dateRange.end;
+        })
+        .map(a => ({
+          id: `apt-${a.id}`,
+          type: 'income' as const,
+          category: 'appointment' as string,
+          title: a.service || 'Atendimento',
+          clientName: a.clientName || '',
+          description: `${a.service} — ${a.clientName}`,
+          amount: a.price || 0,
+          date: a.date.split('T')[0],
+          isAppointment: true,
+          time: a.time,
+          staffId: a.staffId || a.barberId,
+        }));
+
+      // Transações manuais estritamente no período selecionado
       const manualTx = txNoPeriodo
-        .filter(t => !(t as any).linkedAppointmentId)
-        .map(t => ({ ...t, date: (t.date || '').split('T')[0], isAppointment: false }));
-      
+        .filter(t => {
+          if ((t as any).linkedAppointmentId) return false;
+          const d = (t.date || '').split('T')[0];
+          return d >= dateRange.start && d <= dateRange.end;
+        })
+        .map(t => ({
+          ...t,
+          title: t.description || getCategoryLabel(t.category, t.description),
+          clientName: '',
+          date: (t.date || '').split('T')[0],
+          isAppointment: false,
+        }));
+
       // Unir e ordenar por data desc, depois por hora desc
       return [...fromApts, ...manualTx].sort((a, b) => {
         if (b.date !== a.date) return b.date.localeCompare(a.date);
@@ -1084,17 +1258,60 @@ export const CaixaView: React.FC = () => {
     const totalSaidas = extratoItems.filter(i => i.type === 'expense').reduce((s, i) => s + i.amount, 0);
     const resultado = totalEntradas - totalSaidas;
 
+    const searchNormalized = extratoSearch.trim().toLowerCase();
+
     const transacoesFiltradas = extratoItems.filter(t => {
-      if (filtroExtrato === 'entradas') return t.type === 'income';
-      if (filtroExtrato === 'saidas')   return t.type === 'expense';
+      if (filtroExtrato === 'entradas' && t.type !== 'income') return false;
+      if (filtroExtrato === 'saidas' && t.type !== 'expense') return false;
+      if (searchNormalized) {
+        const linkedStaff = t.staffId
+          ? staff.find(s => s.id === t.staffId || s.userId === t.staffId)
+          : null;
+        const staffName = linkedStaff?.name?.toLowerCase() || '';
+        const catLabel = getCategoryLabel(t.category, t.description).toLowerCase();
+        const desc = (t.description || '').toLowerCase();
+        const title = (t.title || '').toLowerCase();
+        const client = (t.clientName || '').toLowerCase();
+        if (
+          !desc.includes(searchNormalized) &&
+          !title.includes(searchNormalized) &&
+          !client.includes(searchNormalized) &&
+          !catLabel.includes(searchNormalized) &&
+          !staffName.includes(searchNormalized)
+        ) {
+          return false;
+        }
+      }
       return true;
     });
 
+    // Totais diários calculados sobre as transações filtradas do dia
+    const dailyNetTotals = transacoesFiltradas.reduce<Record<string, number>>((acc, item) => {
+      const delta = item.type === 'income' ? item.amount : -item.amount;
+      acc[item.date] = (acc[item.date] || 0) + delta;
+      return acc;
+    }, {});
+
+    // Paginação incremental (20 em 20)
+    const visibleItems = transacoesFiltradas.slice(0, visibleExtratoCount);
+    const remainingCount = Math.max(0, transacoesFiltradas.length - visibleExtratoCount);
+
+    // Agrupar itens visíveis por data (mantendo a ordem decrescente)
+    const groupedByDate: Array<{ date: string; items: typeof visibleItems }> = [];
+    visibleItems.forEach(item => {
+      const lastGroup = groupedByDate[groupedByDate.length - 1];
+      if (!lastGroup || lastGroup.date !== item.date) {
+        groupedByDate.push({ date: item.date, items: [item] });
+      } else {
+        lastGroup.items.push(item);
+      }
+    });
+
     return (
-      <div className="space-y-4 pb-20">
-        {/* Filtro de abas — inline estável, sem conflito de sticky scroll */}
-        <div className="pb-1 bg-transparent">
-          <div className="flex bg-surface/90 rounded-2xl p-1 gap-1 border border-white/10 shadow-sm">
+      <div className="space-y-3.5 pb-24">
+        {/* Barra de Filtros Compacta (Pílulas h-8 + Busca Rápida) */}
+        <div className="space-y-2">
+          <div className="flex bg-surface/90 rounded-xl p-1 gap-1 border border-white/10 shadow-sm">
             {(isAdmin
               ? [
                   { key: 'todas',    label: 'Todas'    },
@@ -1106,193 +1323,258 @@ export const CaixaView: React.FC = () => {
                   { key: 'entradas', label: 'Produção' },
                 ]
             ).map(({ key, label }) => {
-
               const isActive = filtroExtrato === key;
-
-              // Cor do fundo ativo por aba
               const activeBg =
-                key === 'todas'    ? (financeScope === 'staff' ? 'bg-[#8B7CFF]' : 'bg-secondary') :   // cor principal do escopo
-                key === 'entradas' ? 'bg-[#34D399]' :   // verde — cor do valor de entrada
-                                     'bg-[#F87171]';    // vermelho — cor do valor de saída
-
-              // Cor do texto ativo
-              const activeText =
-                key === 'todas'    ? 'text-white' :
-                key === 'entradas' ? 'text-white' :
-                                     'text-white';
+                key === 'todas'    ? (financeScope === 'staff' ? 'bg-[#8B7CFF]' : 'bg-secondary') :
+                key === 'entradas' ? 'bg-[#34D399]' :
+                                     'bg-[#F87171]';
 
               return (
                 <button
                   key={key}
-                  onClick={() => setFiltroExtrato(key)}
-                  className={`
-                    flex-1 py-2 rounded-xl text-xs font-black transition-all duration-200 cursor-pointer
-                    ${isActive
-                      ? `${activeBg} ${activeText} shadow-[0_2px_8px_rgba(0,0,0,0.3)]`
-                      : 'text-title hover:text-white'
-                    }
-                  `}
+                  type="button"
+                  onClick={() => setFiltroExtrato(key as any)}
+                  className={`flex-1 h-7 rounded-lg text-[11px] font-extrabold uppercase tracking-wider transition-all duration-200 cursor-pointer border-none ${
+                    isActive
+                      ? `${activeBg} text-white shadow-[0_2px_8px_rgba(0,0,0,0.25)]`
+                      : 'bg-transparent text-title hover:text-white'
+                  }`}
                 >
                   {label}
                 </button>
               );
             })}
           </div>
+
+          {/* Busca rápida no extrato do período */}
+          <div className="relative">
+            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <input
+              type="text"
+              value={extratoSearch}
+              onChange={(e) => {
+                setExtratoSearch(e.target.value);
+                setVisibleExtratoCount(20);
+              }}
+              placeholder="Buscar serviço, cliente ou lançamento..."
+              className="w-full h-8 pl-8 pr-8 rounded-xl bg-[#161F33]/80 border border-white/10 text-xs text-white placeholder:text-slate-400/70 focus:outline-none focus:border-white/25 transition-colors"
+            />
+            {extratoSearch && (
+              <button
+                type="button"
+                onClick={() => {
+                  setExtratoSearch('');
+                  setVisibleExtratoCount(20);
+                }}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-0.5 bg-transparent border-none cursor-pointer"
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
         </div>
 
         {transacoesFiltradas.length === 0 ? (
-          <div className="text-center py-10">
-            <p className="text-title text-sm font-bold">
-              {filtroExtrato === 'entradas'
-                ? 'Nenhuma entrada neste período'
-                : filtroExtrato === 'saidas'
-                ? 'Nenhuma saída neste período'
-                : 'Nenhuma transação neste período'}
+          <div className="text-center py-10 bg-[#161F33]/50 rounded-2xl border border-white/5">
+            <p className="text-title text-xs font-bold uppercase tracking-wider">
+              {extratoSearch
+                ? 'Nenhum lançamento encontrado para esta busca'
+                : filtroExtrato === 'entradas'
+                  ? 'Nenhuma entrada neste período'
+                  : filtroExtrato === 'saidas'
+                    ? 'Nenhuma saída neste período'
+                    : 'Nenhuma transação neste período'}
             </p>
           </div>
         ) : (
-          transacoesFiltradas.map(item => {
-            let icon, iconBg;
-            if (item.isAppointment) {
-              icon = <Scissors size={18} />;
-              iconBg = 'bg-secondary/20 text-secondary';
-            } else if (item.category === 'tip') {
-              icon = <Smile size={18} />;
-              iconBg = 'bg-[#FBBF24]/20 text-[#FBBF24]';
-            } else if (item.type === 'expense') {
-              icon = getIcon(item.category);
-              iconBg = 'bg-[#F87171]/20 text-[#F87171]';
-            } else {
-              icon = <CircleDollarSign size={18} />;
-              iconBg = 'bg-[#34D399]/20 text-[#34D399]';
-            }
-
-            const linkedStaff = item.staffId
-              ? (staff.find(s => s.id === item.staffId || s.userId === item.staffId) ||
-                 (session?.user?.id === item.staffId ? { id: session.user.id, name: 'Profissional' } : null))
-              : null;
-
-            const Content = (
-              <div className="bg-surface p-4 flex items-center gap-3 z-10 w-full">
-                <div className={`w-10 h-10 rounded-full flex items-center justify-center flex-shrink-0 ${iconBg}`}>
-                  {icon}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-bold text-white truncate">
-                    {item.description || getCategoryLabel(item.category, item.description)}
-                  </p>
-                  <p className="text-[11px] text-title font-medium flex items-center gap-1.5 flex-wrap">
-                    <span>{item.date.split('-').reverse().join('/')}</span>
-                    <span>·</span>
-                    <span>{getCategoryLabel(item.category, item.description)}</span>
-                    {isAdmin && (
-                      <span className={`inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-md font-bold ${
-                        linkedStaff
-                          ? 'bg-[#8B7CFF]/15 text-[#8B7CFF] border border-[#8B7CFF]/30'
-                          : 'bg-emerald-400/10 text-emerald-300 border border-emerald-400/20'
-                      }`}>
-                        {linkedStaff ? (
-                          <><User size={10} /> {formatShortName(linkedStaff.name)}</>
-                        ) : (
-                          <><Building2 size={10} /> Barbearia</>
-                        )}
-                      </span>
-                    )}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  <div className={`text-sm font-black ${item.type === 'income' ? 'text-[#34D399]' : 'text-[#F87171]'}`}>
-                    {item.type === 'income' ? '+' : '-'} {formatCurrency(item.amount)}
+          <div className="space-y-4">
+            {groupedByDate.map(group => {
+              const dayNet = dailyNetTotals[group.date] || 0;
+              return (
+                <div key={group.date} className="space-y-1.5">
+                  {/* Cabeçalho do Grupo de Data (Date Header) */}
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">
+                      {formatExtratoDateHeader(group.date)}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-400">
+                      {dayNet >= 0 ? '+ ' : '- '}
+                      {formatCurrency(Math.abs(dayNet))}
+                    </span>
                   </div>
-                  {!item.isAppointment && isAdmin && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteTransaction(item.id);
-                      }}
-                      className="p-1.5 text-title/60 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer border-none"
-                      title="Excluir lançamento"
-                    >
-                      <Trash2 size={15} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
 
-            return (
-              <div key={item.id} className="relative overflow-hidden rounded-2xl bg-surface border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)] group">
-                {!item.isAppointment && isAdmin && (
-                  <div className="absolute inset-y-0 right-0 w-20 bg-red-500 flex items-center justify-center -z-10">
-                    <Trash2 size={20} className="text-white" />
-                  </div>
-                )}
-                {!item.isAppointment && isAdmin ? (
-                  <motion.div 
-                    id={`tx-${item.id}`}
-                    drag="x"
-                    dragConstraints={{ left: -80, right: 0 }}
-                    onDragEnd={(e, info) => {
-                      if (info.offset.x < -40) {
-                        deleteTransaction(item.id);
+                  {/* Card Agrupado de Linhas Compactas do Dia */}
+                  <div className="bg-[#161F33]/90 border border-white/10 rounded-2xl divide-y divide-white/5 overflow-hidden shadow-sm">
+                    {group.items.map(item => {
+                      let icon, iconBg;
+                      if (item.isAppointment) {
+                        icon = <Scissors size={16} />;
+                        iconBg = 'bg-amber-500/15 text-amber-400';
+                      } else if (item.category === 'tip') {
+                        icon = <Smile size={16} />;
+                        iconBg = 'bg-amber-400/15 text-amber-300';
+                      } else if (item.type === 'expense') {
+                        icon = getIcon(item.category);
+                        iconBg = 'bg-rose-500/15 text-rose-400';
+                      } else {
+                        icon = <CircleDollarSign size={16} />;
+                        iconBg = 'bg-emerald-500/15 text-emerald-400';
                       }
-                    }}
-                  >
-                    {Content}
-                  </motion.div>
-                ) : (
-                  <div>{Content}</div>
-                )}
-              </div>
-            );
-          })
+
+                      const linkedStaff = item.staffId
+                        ? (staff.find(s => s.id === item.staffId || s.userId === item.staffId) ||
+                           (session?.user?.id === item.staffId ? { id: session.user.id, name: 'Profissional' } : null))
+                        : null;
+
+                      const staffShort = linkedStaff ? formatShortName(linkedStaff.name) : '';
+
+                      // Evita repetir o nome do profissional no título principal se já aparece no subtítulo
+                      const cleanTitle = (() => {
+                        if (item.isAppointment) {
+                          return item.title || 'Atendimento';
+                        }
+                        let raw = (item.title || getCategoryLabel(item.category, item.description)).trim();
+                        if (linkedStaff && linkedStaff.name) {
+                          const escapedFull = linkedStaff.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                          const escapedShort = staffShort.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                          raw = raw
+                            .replace(new RegExp(`\\s*[-—–:]\\s*${escapedFull}$`, 'i'), '')
+                            .replace(new RegExp(`\\s*\\(${escapedFull}\\)$`, 'i'), '')
+                            .replace(new RegExp(`\\s*[-—–:]\\s*${escapedShort}$`, 'i'), '')
+                            .trim();
+                        }
+                        return raw || getCategoryLabel(item.category, item.description);
+                      })();
+
+                      // Subtítulo único compacto sem repetir a data
+                      const categoryOrClient = item.isAppointment
+                        ? (item.clientName ? `Cliente: ${item.clientName}` : 'Atendimento')
+                        : getCategoryLabel(item.category, item.description);
+
+                      return (
+                        <div
+                          key={item.id}
+                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors"
+                        >
+                          {/* 1. Ícone compacto à esquerda */}
+                          <div className={`w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 ${iconBg}`}>
+                            {icon}
+                          </div>
+
+                          {/* 2. Bloco Central (2 linhas enxutas sem repetição) */}
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-bold text-white truncate leading-snug">
+                              {cleanTitle}
+                            </p>
+                            <p className="text-[11px] text-slate-400 flex items-center gap-1.5 truncate leading-tight mt-0.5">
+                              <span className="truncate">{categoryOrClient}</span>
+                              {isAdmin && (
+                                <>
+                                  <span className="text-slate-600 shrink-0">•</span>
+                                  <span className={`shrink-0 font-semibold ${linkedStaff ? 'text-[#A599FF]' : 'text-emerald-400/90'}`}>
+                                    {linkedStaff ? `✂️ ${staffShort}` : '🏢 Barbearia'}
+                                  </span>
+                                </>
+                              )}
+                              {item.time && (
+                                <>
+                                  <span className="text-slate-600 shrink-0">•</span>
+                                  <span className="text-slate-500 shrink-0">{item.time}</span>
+                                </>
+                              )}
+                            </p>
+                          </div>
+
+                          {/* 3. Valor à direita (+ botão excluir para lançamentos manuais) */}
+                          <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <span className={`text-sm font-extrabold whitespace-nowrap ${
+                              item.type === 'income' ? 'text-emerald-400' : 'text-rose-400'
+                            }`}>
+                              {item.type === 'income' ? '+' : '-'} {formatCurrency(item.amount)}
+                            </span>
+                            {!item.isAppointment && isAdmin && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  deleteTransaction(item.id);
+                                }}
+                                className="p-1 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer border-none bg-transparent"
+                                title="Excluir lançamento"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Botão de Paginação Incremental (Carregar de 20 em 20) */}
+            {remainingCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setVisibleExtratoCount(prev => prev + 20)}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#161F33] hover:bg-[#1E2942] border border-white/10 text-xs font-bold text-slate-200 flex items-center justify-center gap-2 transition-all active:scale-[0.99] cursor-pointer shadow-sm"
+              >
+                <span>Mostrar mais lançamentos (+{remainingCount} {remainingCount === 1 ? 'restante' : 'restantes'})</span>
+                <ChevronDown size={14} className="text-secondary" />
+              </button>
+            )}
+          </div>
         )}
 
-        {/* Sticky footer */}
-        <div className="fixed bottom-[64px] left-0 right-0 bg-surface/90 backdrop-blur-[12px] border-t border-white/10 p-3 flex justify-between items-center text-[10px] font-bold z-20">
-          {isAdmin ? (
-            <>
-              <div className="text-center">
-                <p className="text-title uppercase mb-1">Entradas</p>
-                <p className="text-[#34D399]">{formatCurrency(totalEntradas)}</p>
-              </div>
-              <div className="text-center">
-                <p className="text-title uppercase mb-1">Saídas</p>
-                <p className="text-[#F87171]">{formatCurrency(totalSaidas)}</p>
-              </div>
-              <div className="text-center">
-                <p className="text-title uppercase mb-1">Resultado</p>
-                <p className={resultado >= 0 ? 'text-[#34D399]' : 'text-[#F87171]'}>{formatCurrency(resultado)}</p>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="text-center">
-                <p className="text-title uppercase mb-1">Produção Total</p>
-                <p className="text-[#34D399] font-black">{formatCurrency(totalEntradas)}</p>
-              </div>
-              {(() => {
-                const taxa = loggedInStaff?.commissionRate ?? (selectedStaff?.commissionRate || 0);
-                const valorComissao = aptIncome * (taxa / 100);
-                const totalGorjetas = txNoPeriodo.filter(t => t.type === 'income' && t.category === 'tip' && !(t as any).linkedAppointmentId).reduce((s,t) => s+t.amount, 0);
-                const totalReceber = valorComissao + totalGorjetas;
-                return (
-                  <>
-                    <div className="text-center">
-                      <p className="text-title uppercase mb-1">Comissão {taxa > 0 ? `(${taxa}%)` : ''}</p>
-                      <p className="text-indigo-400 font-black">{formatCurrency(valorComissao)}</p>
-                    </div>
-                    <div className="text-center">
-                      <p className="text-title uppercase mb-1">Total a Receber</p>
-                      <p className="text-emerald-400 font-black">{formatCurrency(totalReceber)}</p>
-                    </div>
-                  </>
-                );
-              })()}
-            </>
-          )}
-        </div>
+        {/* Sticky footer renderizado fora de containers com transform */}
+        {typeof document !== 'undefined' && createPortal(
+          <div className="fixed bottom-[64px] left-0 right-0 bg-surface/90 backdrop-blur-[12px] border-t border-white/10 p-3 flex justify-between items-center text-[10px] font-bold z-20">
+            {isAdmin ? (
+              <>
+                <div className="text-center">
+                  <p className="text-title uppercase mb-1">Entradas</p>
+                  <p className="text-[#34D399]">{formatCurrency(totalEntradas)}</p>
+                </div>
+                <div className="text-center">
+                  <p className="text-title uppercase mb-1">Saídas</p>
+                  <p className="text-[#F87171]">{formatCurrency(totalSaidas)}</p>
+                </div>
+                <div className="text-center">
+                  <p className="text-title uppercase mb-1">Resultado</p>
+                  <p className={resultado >= 0 ? 'text-[#34D399]' : 'text-[#F87171]'}>{formatCurrency(resultado)}</p>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="text-center">
+                  <p className="text-title uppercase mb-1">Produção Total</p>
+                  <p className="text-[#34D399] font-black">{formatCurrency(totalEntradas)}</p>
+                </div>
+                {(() => {
+                  const taxa = loggedInStaff?.commissionRate ?? (selectedStaff?.commissionRate || 0);
+                  const valorComissao = aptIncome * (taxa / 100);
+                  const totalGorjetas = txNoPeriodo.filter(t => t.type === 'income' && t.category === 'tip' && !(t as any).linkedAppointmentId).reduce((s,t) => s+t.amount, 0);
+                  const totalReceber = valorComissao + totalGorjetas;
+                  return (
+                    <>
+                      <div className="text-center">
+                        <p className="text-title uppercase mb-1">Comissão {taxa > 0 ? `(${taxa}%)` : ''}</p>
+                        <p className="text-indigo-400 font-black">{formatCurrency(valorComissao)}</p>
+                      </div>
+                      <div className="text-center">
+                        <p className="text-title uppercase mb-1">Total a Receber</p>
+                        <p className="text-emerald-400 font-black">{formatCurrency(totalReceber)}</p>
+                      </div>
+                    </>
+                  );
+                })()}
+              </>
+            )}
+          </div>,
+          document.body
+        )}
       </div>
     );
   };
@@ -1312,9 +1594,10 @@ export const CaixaView: React.FC = () => {
 
     // Clientes únicos no período
     const clientesPeriodo = completedApts.reduce<Record<string, { nome: string; visitas: number; total: number }>>((acc, a) => {
-      if (!acc[a.phone]) acc[a.phone] = { nome: a.clientName, visitas: 0, total: 0 };
-      acc[a.phone].visitas += 1;
-      acc[a.phone].total += a.price || 0;
+      const key = a.phone || a.clientName || a.id;
+      if (!acc[key]) acc[key] = { nome: a.clientName || 'Cliente', visitas: 0, total: 0 };
+      acc[key].visitas += 1;
+      acc[key].total += a.price || 0;
       return acc;
     }, {});
     const clientesArr = Object.entries(clientesPeriodo).map(([phone, v]: [string, { nome: string; visitas: number; total: number }]) => ({ phone, ...v }));
@@ -1322,20 +1605,22 @@ export const CaixaView: React.FC = () => {
       ? (clientesArr.filter(c => c.visitas >= 2).length / clientesArr.length * 100)
       : 0;
 
-    const topFreq = [...clientesArr].sort((a, b) => b.visitas - a.visitas).slice(0, 5);
-    const topValor = [...clientesArr].sort((a, b) => b.total - a.total).slice(0, 5);
+    const topFreq = [...clientesArr].sort((a, b) => b.visitas - a.visitas || b.total - a.total).slice(0, 5);
+    const topValor = [...clientesArr].sort((a, b) => b.total - a.total || b.visitas - a.visitas).slice(0, 5);
 
     // Clientes inativos: último completed há mais de 30 dias
     const trintaStr = (() => { const d = new Date(); d.setDate(d.getDate() - 30); return d.toISOString().split('T')[0]; })();
     const ultimoCorte: Record<string, string> = {};
     sourceApts.filter(a => a.status === 'completed').forEach(a => {
-      if (!ultimoCorte[a.phone] || a.date > ultimoCorte[a.phone]) ultimoCorte[a.phone] = a.date;
+      const key = a.phone || a.clientName;
+      if (!key) return;
+      if (!ultimoCorte[key] || a.date > ultimoCorte[key]) ultimoCorte[key] = a.date;
     });
     const inativos = Object.entries(ultimoCorte)
       .filter(([, date]) => date < trintaStr)
       .map(([phone, date]) => ({
         phone,
-        nome: sourceApts.find(a => a.phone === phone)?.clientName || phone,
+        nome: sourceApts.find(a => (a.phone || a.clientName) === phone)?.clientName || phone,
         diasAtraso: Math.floor((hoje.getTime() - new Date(date).getTime()) / (1000 * 60 * 60 * 24)),
       }))
       .sort((a, b) => b.diasAtraso - a.diasAtraso);
@@ -1343,18 +1628,24 @@ export const CaixaView: React.FC = () => {
     const inativosVisiveis = showAllInativos ? inativos : inativos.slice(0, 5);
 
     const noShowClientes = clientesArr
-      .map(c => ({ ...c, faltas: sourceApts.filter(a => a.phone === c.phone && a.status === 'no-show' && a.date >= dateRange.start && a.date <= dateRange.end).length }))
+      .map(c => ({ ...c, faltas: sourceApts.filter(a => (a.phone || a.clientName) === c.phone && a.status === 'no-show' && a.date >= dateRange.start && a.date <= dateRange.end).length }))
       .filter(c => c.faltas > 0)
       .sort((a, b) => b.faltas - a.faltas)
       .slice(0, 3);
 
-    // Clientes atendidos únicos no período (phones distintos)
+    // Clientes atendidos únicos no período
     const clientesAtendidos = clientesArr.length;
+
+    // Total de clientes cadastrados na base (ou total histórico único)
+    const totalHistoricoUnicos = new Set(sourceApts.map(a => a.phone || a.clientName).filter(Boolean)).size;
+    const totalCadastrados = isAdmin && financeScope === 'shop'
+      ? Math.max(customers?.length || 0, totalHistoricoUnicos, clientesAtendidos)
+      : Math.max(totalHistoricoUnicos, clientesAtendidos);
 
     // Novos clientes: primeiro atendimento de todos os tempos cai dentro do dateRange
     const novosClientes = clientesArr.filter(c => {
       const todosApts = sourceApts
-        .filter(a => a.phone === c.phone && a.status === 'completed')
+        .filter(a => (a.phone || a.clientName) === c.phone && a.status === 'completed')
         .map(a => a.date)
         .sort();
       return todosApts.length > 0 && todosApts[0] >= dateRange.start && todosApts[0] <= dateRange.end;
@@ -1363,176 +1654,244 @@ export const CaixaView: React.FC = () => {
     // Inativos em risco: sem visita há mais de 60 dias
     const inativosEmRisco = inativos.filter(c => c.diasAtraso > 60).length;
 
-    const ClienteItem: React.FC<{ nome: string; sub: string; valor: string }> = ({ nome, sub, valor }) => (
-      <div className="flex items-center gap-3 py-2">
-        <div className={`w-9 h-9 rounded-full flex items-center justify-center text-white text-xs font-black flex-shrink-0 ${getAvatarColor(nome)}`}>
-          {getInitials(nome)}
+    const RankingClienteRow: React.FC<{
+      pos: number;
+      nome: string;
+      visitas: number;
+      valor: string;
+    }> = ({ pos, nome, visitas, valor }) => {
+      const posBadgeClass =
+        pos === 1
+          ? 'bg-amber-500/20 text-amber-400 border-amber-500/40'
+          : pos === 2
+            ? 'bg-slate-300/15 text-slate-200 border-slate-300/30'
+            : pos === 3
+              ? 'bg-orange-400/15 text-orange-300 border-orange-400/30'
+              : 'bg-white/5 text-slate-400 border-white/10';
+
+      return (
+        <div className="flex items-center gap-2.5 py-2.5 first:pt-0 last:pb-0">
+          <span className={`w-6 h-6 rounded-lg border text-[10px] font-black flex items-center justify-center shrink-0 ${posBadgeClass}`}>
+            {pos}º
+          </span>
+          <div className={`w-8 h-8 rounded-full flex items-center justify-center text-white text-[11px] font-black flex-shrink-0 ${getAvatarColor(nome)}`}>
+            {getInitials(nome)}
+          </div>
+          <p className="text-xs font-bold text-white truncate flex-1 min-w-0">
+            {nome}
+          </p>
+          <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/10 text-[10px] font-bold text-slate-300 shrink-0">
+            {visitas} {visitas === 1 ? 'visita' : 'visitas'}
+          </span>
+          <span className="text-xs font-black text-secondary shrink-0 min-w-[68px] text-right">
+            {valor}
+          </span>
         </div>
-        <div className="flex-1 min-w-0">
-          <p className="text-sm font-bold text-white truncate">{nome}</p>
-          <p className="text-[11px] text-title">{sub}</p>
-        </div>
-        <span className="text-sm font-black text-secondary">{valor}</span>
-      </div>
-    );
+      );
+    };
 
     return (
-      <div className="space-y-4 pb-6">
-        {/* ── BLOCO 1: Visão Geral (sempre fixo, independente do período) ── */}
-        <div>
-          <p className="text-[10px] font-bold uppercase text-title mb-2 tracking-[0.1em]">
-            Visão Geral
-          </p>
-          <div className="flex gap-3">
-            {/* Clientes Ativos */}
-            <div className="flex-1 bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)] relative overflow-hidden">
-              <Users size={48} className="absolute bottom-2 right-3 text-white/[0.06] pointer-events-none" />
-              <p className="text-[10px] font-bold uppercase text-title mb-1">Clientes Ativos</p>
-              <p className="text-2xl font-black text-white">{clientesAtivos}</p>
-              <p className="text-[10px] text-title">últimos 60 dias</p>
+      <div className="space-y-3.5 pb-6">
+        {/* ── Grid 2x2 Compacto de KPIs de Clientes ── */}
+        <div className="grid grid-cols-2 gap-2.5">
+          {/* 1. Cadastrados / Base Ativa */}
+          <div className="bg-surface rounded-2xl p-3 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)] relative overflow-hidden">
+            <Users size={36} className="absolute bottom-1.5 right-2.5 text-white/[0.05] pointer-events-none" />
+            <p className="text-[10px] font-bold uppercase text-title tracking-wider">Cadastrados</p>
+            <p className="text-xl font-black text-white mt-0.5 leading-tight">{totalCadastrados}</p>
+            <p className="text-[10px] text-emerald-400/90 font-semibold mt-0.5 truncate">
+              {clientesAtivos} ativos (últ. 60d)
+            </p>
+          </div>
+
+          {/* 2. Atendidos no Período */}
+          <div className="bg-surface rounded-2xl p-3 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)] relative overflow-hidden">
+            <Scissors size={36} className="absolute bottom-1.5 right-2.5 text-white/[0.05] pointer-events-none" />
+            <p className="text-[10px] font-bold uppercase text-title tracking-wider">
+              {periodo === 'mes' ? 'Atendidos no Mês' : 'Atendidos no Período'}
+            </p>
+            <p className="text-xl font-black text-white mt-0.5 leading-tight">{clientesAtendidos}</p>
+            <p className="text-[10px] text-title mt-0.5 truncate">clientes únicos</p>
+          </div>
+
+          {/* 3. Novos no Período */}
+          <div className="bg-surface rounded-2xl p-3 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)] relative overflow-hidden">
+            <UserPlus size={36} className="absolute bottom-1.5 right-2.5 text-white/[0.05] pointer-events-none" />
+            <p className="text-[10px] font-bold uppercase text-title tracking-wider">Novos</p>
+            <p className={`text-xl font-black mt-0.5 leading-tight ${novosClientes > 0 ? 'text-secondary' : 'text-white'}`}>
+              {novosClientes}
+            </p>
+            <p className="text-[10px] text-title mt-0.5 truncate">primeira visita</p>
+          </div>
+
+          {/* 4. Inativos */}
+          <div className="bg-surface rounded-2xl p-3 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)] relative overflow-hidden">
+            <AlertTriangle size={36} className="absolute bottom-1.5 right-2.5 text-white/[0.05] pointer-events-none" />
+            <p className="text-[10px] font-bold uppercase text-title tracking-wider">Inativos</p>
+            <p className={`text-xl font-black mt-0.5 leading-tight ${inativosEmRisco > 0 ? 'text-[#F87171]' : inativos.length > 0 ? 'text-amber-400' : 'text-white'}`}>
+              {inativos.length}
+            </p>
+            <p className="text-[10px] text-title mt-0.5 truncate">
+              {inativosEmRisco > 0 ? `${inativosEmRisco} em risco (+60d)` : 'sem visita +30 dias'}
+            </p>
+          </div>
+        </div>
+
+        {/* ── Barra de Taxa de Retorno / Fidelização ── */}
+        <div className="bg-surface rounded-2xl p-3.5 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)]">
+          <div className="flex justify-between items-center">
+            <div>
+              <p className="text-[10px] font-bold uppercase text-title tracking-wider">Taxa de Retorno / Fidelização</p>
+              <p className="text-[10px] text-title/80 mt-0.5">Clientes com 2 ou mais visitas no período</p>
             </div>
-            {/* Inativos em risco */}
-            <div className="flex-1 bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)] relative overflow-hidden">
-              <AlertTriangle size={48} className="absolute bottom-2 right-3 text-white/[0.06] pointer-events-none" />
-              <p className="text-[10px] font-bold uppercase text-title mb-1">Em Risco</p>
-              <p className={`text-2xl font-black ${inativosEmRisco > 0 ? 'text-[#F87171]' : 'text-white'}`}>
-                {inativosEmRisco}
-              </p>
-              <p className="text-[10px] text-title">sem visita +60 dias</p>
+            <span className="text-xl font-black text-secondary">{returnRate.toFixed(0)}%</span>
+          </div>
+          <div className="w-full bg-primary/40 rounded-full h-2 mt-2.5 overflow-hidden">
+            <div
+              className="bg-secondary h-2 rounded-full transition-all"
+              style={{ width: `${ returnRate > 0 ? Math.max(Math.min(returnRate, 100), 4) : 0 }%` }}
+            />
+          </div>
+        </div>
+
+        {/* ── Rankings Compactos Numerados (Mais Frequentes & Maior Valor) ── */}
+        {periodo !== 'dia' && topFreq.length > 0 && (
+          <div className="bg-surface rounded-2xl p-3.5 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)]">
+            <div className="flex items-center justify-between mb-2.5">
+              <p className="text-[10px] font-bold uppercase text-title tracking-wider">Mais Frequentes</p>
+              <span className="text-[9px] font-semibold text-title/70 uppercase">Posição · Visitas · Total</span>
+            </div>
+            <div className="divide-y divide-white/5">
+              {topFreq.map((c, idx) => (
+                <RankingClienteRow
+                  key={c.phone}
+                  pos={idx + 1}
+                  nome={c.nome}
+                  visitas={c.visitas}
+                  valor={formatCurrency(c.total)}
+                />
+              ))}
             </div>
           </div>
-          {inativos.length > 0 && (
-            <div className="mt-3 bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-              <p className="text-[10px] font-bold uppercase text-title mb-3">Clientes Inativos</p>
-              {inativosVisiveis.map(c => (
-                <div key={c.phone} className="flex items-center gap-3 py-2">
-                  <div className={`w-9 h-9 rounded-full flex items-center justify-center text-white text-xs font-black flex-shrink-0 ${getAvatarColor(c.nome)}`}>
-                    {getInitials(c.nome)}
+        )}
+
+        {periodo !== 'dia' && topValor.length > 0 && (
+          <div className="bg-surface rounded-2xl p-3.5 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)]">
+            <div className="flex items-center justify-between mb-2.5">
+              <p className="text-[10px] font-bold uppercase text-title tracking-wider">Maior Valor (LTV no Período)</p>
+              <span className="text-[9px] font-semibold text-title/70 uppercase">Top {topValor.length}</span>
+            </div>
+            <div className="divide-y divide-white/5">
+              {topValor.map((c, idx) => (
+                <RankingClienteRow
+                  key={c.phone}
+                  pos={idx + 1}
+                  nome={c.nome}
+                  visitas={c.visitas}
+                  valor={formatCurrency(c.total)}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── Atendimentos do Dia (quando filtro = Dia) ── */}
+        {periodo === 'dia' && clientesAtendidos > 0 && (
+          <div className="bg-surface rounded-2xl p-3.5 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)]">
+            <p className="text-[10px] font-bold uppercase text-title mb-2.5 tracking-wider">Atendimentos do Dia</p>
+            <div className="divide-y divide-white/5">
+              {completedApts.map((a, idx) => (
+                <div key={a.id} className="flex items-center gap-2.5 py-2.5 first:pt-0 last:pb-0">
+                  <span className="w-6 h-6 rounded-lg bg-white/5 border border-white/10 text-[10px] font-black text-slate-300 flex items-center justify-center shrink-0">
+                    {idx + 1}º
+                  </span>
+                  <div className={`w-8 h-8 rounded-full flex items-center justify-center text-white text-[11px] font-black flex-shrink-0 ${getAvatarColor(a.clientName)}`}>
+                    {getInitials(a.clientName)}
                   </div>
                   <div className="flex-1 min-w-0">
-                    <p className="text-sm font-bold text-white truncate">{c.nome}</p>
-                    <div className="flex items-center gap-1.5 mt-0.5">
-                      <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black ${
-                        c.diasAtraso > 60
-                          ? 'bg-[#F87171]/15 text-[#F87171] border border-[#F87171]/30'
-                          : 'bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30'
-                      }`}>
-                        {c.diasAtraso > 60 ? '⚠ Risco alto' : '· Atenção'}
-                      </span>
-                      <span className="text-[10px] text-title">{c.diasAtraso} dias sem visita</span>
+                    <p className="text-xs font-bold text-white truncate">{a.clientName}</p>
+                    <p className="text-[10px] text-title truncate">{a.service} · {a.time}</p>
+                  </div>
+                  <span className="text-xs font-black text-secondary shrink-0">{formatCurrency(a.price || 0)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── Clientes Inativos (+30 dias) ── */}
+        {inativos.length > 0 && (
+          <div className="bg-surface rounded-2xl p-3.5 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)]">
+            <div className="flex items-center justify-between mb-2.5">
+              <p className="text-[10px] font-bold uppercase text-title tracking-wider">Clientes Inativos (+30 dias)</p>
+              <span className="text-[10px] font-bold text-slate-400">{inativos.length} {inativos.length === 1 ? 'cliente' : 'clientes'}</span>
+            </div>
+            <div className="divide-y divide-white/5">
+              {inativosVisiveis.map(c => (
+                <div key={c.phone} className="flex items-center justify-between gap-2.5 py-2 first:pt-0 last:pb-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className={`w-8 h-8 rounded-full flex items-center justify-center text-white text-[11px] font-black flex-shrink-0 ${getAvatarColor(c.nome)}`}>
+                      {getInitials(c.nome)}
                     </div>
+                    <p className="text-xs font-bold text-white truncate">{c.nome}</p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[10px] text-title">{c.diasAtraso}d sem visita</span>
+                    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-black ${
+                      c.diasAtraso > 60
+                        ? 'bg-[#F87171]/15 text-[#F87171] border border-[#F87171]/30'
+                        : 'bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30'
+                    }`}>
+                      {c.diasAtraso > 60 ? '⚠ Risco' : 'Atenção'}
+                    </span>
                   </div>
                 </div>
               ))}
-              {inativos.length > 5 && (
-                <button
-                  onClick={() => setShowAllInativos(!showAllInativos)}
-                  className="mt-2 text-xs text-secondary font-bold w-full text-center"
-                >
-                  {showAllInativos ? 'Ver menos' : `Ver todos (${inativos.length})`}
-                </button>
-              )}
             </div>
-          )}
-        </div>
-
-        {/* ── BLOCO 2: No período selecionado (responde ao filtro) ── */}
-        <div>
-          <p className="text-[10px] font-bold uppercase text-title mb-2 tracking-[0.1em]">
-            No Período
-          </p>
-          <div className="flex gap-3">
-            {/* Clientes Atendidos */}
-            <div className="flex-1 bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)] relative overflow-hidden">
-              <Scissors size={48} className="absolute bottom-2 right-3 text-white/[0.06] pointer-events-none" />
-              <p className="text-[10px] font-bold uppercase text-title mb-1">Atendidos</p>
-              <p className="text-2xl font-black text-white">{clientesAtendidos}</p>
-              <p className="text-[10px] text-title">clientes únicos</p>
-            </div>
-            {/* Novos Clientes */}
-            <div className="flex-1 bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)] relative overflow-hidden">
-              <UserPlus size={48} className="absolute bottom-2 right-3 text-white/[0.06] pointer-events-none" />
-              <p className="text-[10px] font-bold uppercase text-title mb-1">Novos</p>
-              <p className={`text-2xl font-black ${novosClientes > 0 ? 'text-secondary' : 'text-white'}`}>
-                {novosClientes}
-              </p>
-              <p className="text-[10px] text-title">primeira visita</p>
-            </div>
-          </div>
-
-          {/* Taxa de retorno — logo abaixo, largura total */}
-          <div className="mt-3 bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-            <div className="flex justify-between items-baseline">
-              <div>
-                <p className="text-[10px] font-bold uppercase text-title mb-1">Taxa de Retorno</p>
-                <p className="text-[10px] text-title">clientes com ≥ 2 visitas no período</p>
-              </div>
-              <p className="text-2xl font-black text-white">{returnRate.toFixed(0)}%</p>
-            </div>
-            {/* Barra de progresso */}
-            <div className="w-full bg-primary/40 rounded-full h-2 mt-3">
-              <div
-                className="bg-secondary h-2 rounded-full transition-all"
-                style={{ width: `${Math.min(returnRate, 100)}%` }}
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Top frequência */}
-        {periodo !== 'dia' && topFreq.length > 0 && (
-          <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-            <p className="text-[10px] font-bold uppercase text-title mb-3">Mais Frequentes</p>
-            {topFreq.map(c => <ClienteItem key={c.phone} nome={c.nome} sub={`${c.visitas} visita${c.visitas > 1 ? 's' : ''}`} valor={formatCurrency(c.total)} />)}
+            {inativos.length > 5 && (
+              <button
+                type="button"
+                onClick={() => setShowAllInativos(!showAllInativos)}
+                className="mt-2.5 pt-2 border-t border-white/5 text-xs text-secondary font-bold w-full text-center bg-transparent border-x-0 border-b-0 cursor-pointer"
+              >
+                {showAllInativos ? 'Ver menos' : `Ver todos (${inativos.length})`}
+              </button>
+            )}
           </div>
         )}
 
-        {/* Top valor */}
-        {periodo !== 'dia' && topValor.length > 0 && (
-          <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-            <p className="text-[10px] font-bold uppercase text-title mb-3">Maior Valor</p>
-            {topValor.map(c => <ClienteItem key={c.phone} nome={c.nome} sub={`${c.visitas} visita${c.visitas > 1 ? 's' : ''}`} valor={formatCurrency(c.total)} />)}
-          </div>
-        )}
-
-        {/* Atendimentos do Dia */}
-        {periodo === 'dia' && clientesAtendidos > 0 && (
-          <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-            <p className="text-[10px] font-bold uppercase text-title mb-2">Atendimentos do Dia</p>
-            {completedApts.map(a => (
-              <div key={a.id} className="flex items-center gap-3 py-2">
-                <div className={`w-9 h-9 rounded-full flex items-center justify-center text-white text-xs font-black flex-shrink-0 ${getAvatarColor(a.clientName)}`}>
-                  {getInitials(a.clientName)}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-bold text-white truncate">{a.clientName}</p>
-                  <p className="text-[11px] text-title">{a.service} · {a.time}</p>
-                </div>
-                <span className="text-sm font-black text-secondary">{formatCurrency(a.price || 0)}</span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Faltantes */}
+        {/* ── Maiores Faltantes ── */}
         {noShowClientes.length > 0 && (
-          <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-            <p className="text-[10px] font-bold uppercase text-title mb-3">Maiores Faltantes</p>
-            {noShowClientes.map(c => (
-              <ClienteItem
-                key={c.phone}
-                nome={c.nome}
-                sub={`${c.faltas} falta${c.faltas > 1 ? 's' : ''} no período`}
-                valor={ticketMedio > 0 ? `${c.faltas}x · ${formatCurrency(c.faltas * ticketMedio)}` : `${c.faltas}x`}
-              />
-            ))}
+          <div className="bg-surface rounded-2xl p-3.5 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.25)]">
+            <p className="text-[10px] font-bold uppercase text-title mb-2.5 tracking-wider">Maiores Faltantes no Período</p>
+            <div className="divide-y divide-white/5">
+              {noShowClientes.map((c, idx) => (
+                <div key={c.phone} className="flex items-center gap-2.5 py-2 first:pt-0 last:pb-0">
+                  <span className="w-6 h-6 rounded-lg bg-rose-500/15 border border-rose-500/30 text-[10px] font-black text-rose-400 flex items-center justify-center shrink-0">
+                    {idx + 1}º
+                  </span>
+                  <div className={`w-8 h-8 rounded-full flex items-center justify-center text-white text-[11px] font-black flex-shrink-0 ${getAvatarColor(c.nome)}`}>
+                    {getInitials(c.nome)}
+                  </div>
+                  <p className="text-xs font-bold text-white truncate flex-1">{c.nome}</p>
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-400 text-[10px] font-bold shrink-0">
+                    {c.faltas} {c.faltas === 1 ? 'falta' : 'faltas'}
+                  </span>
+                  {ticketMedio > 0 && (
+                    <span className="text-xs font-black text-rose-400 shrink-0">
+                      -{formatCurrency(c.faltas * ticketMedio)}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
         {clientesArr.length === 0 && (
-          <div className="flex flex-col items-center justify-center p-8 text-title">
-            <Users size={48} className="mb-4 opacity-50" />
-            <p className="text-sm font-medium">Nenhum cliente neste período.</p>
+          <div className="flex flex-col items-center justify-center py-8 px-4 text-title bg-surface/50 rounded-2xl border border-white/5">
+            <Users size={36} className="mb-2 opacity-40" />
+            <p className="text-xs font-bold uppercase tracking-wider">Nenhum cliente atendido neste período</p>
           </div>
         )}
       </div>
@@ -1541,9 +1900,10 @@ export const CaixaView: React.FC = () => {
 
   const renderServicos = () => {
     const servicosMap = completedApts.reduce<Record<string, { total: number; count: number }>>((acc, a) => {
-      if (!acc[a.service]) acc[a.service] = { total: 0, count: 0 };
-      acc[a.service].total += a.price || 0;
-      acc[a.service].count += 1;
+      const sName = a.service || 'Serviço';
+      if (!acc[sName]) acc[sName] = { total: 0, count: 0 };
+      acc[sName].total += a.price || 0;
+      acc[sName].count += 1;
       return acc;
     }, {});
 
@@ -1551,66 +1911,151 @@ export const CaixaView: React.FC = () => {
       .map(([name, v]: [string, { total: number; count: number }]) => ({ name, ...v, ticket: v.count > 0 ? v.total / v.count : 0 }))
       .sort((a, b) => b.total - a.total);
 
-    const maxTotal = servicosArr[0]?.total || 1; // fix logic here
+    const maxTotal = servicosArr[0]?.total || 1;
+    const totalRevenueServicos = servicosArr.reduce((sum, s) => sum + s.total, 0);
 
-    const PIE_COLORS = ['#F99417', '#34D399', '#FBBF24', '#F87171', '#A78BFA'];
+    // Paleta de Cores Harmônica (Âmbar, Roxo, Azul, Esmeralda, Rosa)
+    const PIE_COLORS = ['#F59E0B', '#8B5CF6', '#38BDF8', '#10B981', '#F43F5E'];
     const totalApts = completedApts.length;
     const pieData = (() => {
       const top = servicosArr.slice(0, 5);
       const outros = servicosArr.slice(5).reduce((s, v) => s + v.count, 0);
-      const data = top.map(s => ({ name: s.name, value: s.count }));
-      if (outros > 0) data.push({ name: 'Outros', value: outros });
+      const outrosRevenue = servicosArr.slice(5).reduce((s, v) => s + v.total, 0);
+      const data = top.map(s => ({ name: s.name, value: s.count, revenue: s.total }));
+      if (outros > 0) data.push({ name: 'Outros', value: outros, revenue: outrosRevenue });
       return data;
     })();
 
     if (servicosArr.length === 0) return (
-      <div className="flex flex-col items-center justify-center p-8 text-title">
-        <Scissors size={48} className="mb-4 opacity-50" />
-        <p className="text-sm font-medium">Nenhum serviço realizado neste período.</p>
+      <div className="flex flex-col items-center justify-center p-8 text-title bg-surface/50 rounded-2xl border border-white/5">
+        <Scissors size={40} className="mb-3 opacity-40" />
+        <p className="text-xs font-bold uppercase tracking-wider">Nenhum serviço realizado neste período.</p>
       </div>
     );
 
     return (
       <div className="space-y-4 pb-6">
-        {/* Ranking */}
+        {/* Ranking por Faturamento Enriquecido */}
         <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-          <p className="text-[10px] font-bold uppercase text-title mb-3">Ranking por Faturamento</p>
-          <div className="space-y-3">
-            {servicosArr.map((s, i) => (
-              <div key={s.name}>
-                <div className="flex justify-between items-baseline mb-1">
-                  <span className="text-sm font-bold text-white truncate max-w-[55%]">{s.name}</span>
-                  <span className="text-xs font-black text-secondary">{formatCurrency(s.total)}</span>
+          <div className="flex items-center justify-between mb-3">
+            <p className="text-[10px] font-bold uppercase text-title tracking-wider">Ranking por Faturamento</p>
+            <span className="text-[10px] font-extrabold text-emerald-400">{formatCurrency(totalRevenueServicos)} total</span>
+          </div>
+          <div className="space-y-3.5">
+            {servicosArr.map((s, i) => {
+              const revPct = totalRevenueServicos > 0 ? Math.round((s.total / totalRevenueServicos) * 100) : 0;
+              const barColor = PIE_COLORS[i % PIE_COLORS.length];
+              return (
+                <div key={s.name} className="space-y-1.5">
+                  <div className="flex justify-between items-center gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-5 h-5 rounded-md text-[10px] font-black flex items-center justify-center shrink-0 text-slate-950"
+                        style={{ backgroundColor: barColor }}
+                      >
+                        {i + 1}º
+                      </span>
+                      <span className="text-sm font-bold text-white truncate">{s.name}</span>
+                    </div>
+                    <span className="text-sm font-black text-secondary shrink-0">{formatCurrency(s.total)}</span>
+                  </div>
+                  <div className="w-full bg-primary/40 rounded-full h-2 overflow-hidden">
+                    <div
+                      className="h-2 rounded-full transition-all"
+                      style={{ width: `${Math.max((s.total / maxTotal) * 100, 4)}%`, backgroundColor: barColor }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-semibold">
+                    <span>
+                      {s.count} {s.count === 1 ? 'atendimento' : 'atendimentos'} • <strong className="text-slate-200">{revPct}% da receita</strong>
+                    </span>
+                    <span className="text-[10px] text-title">
+                      Ticket: {formatCurrency(s.ticket)}
+                    </span>
+                  </div>
                 </div>
-                <div className="w-full bg-primary/40 rounded-full h-1.5">
-                  <div className="bg-secondary h-1.5 rounded-full" style={{ width: `${(s.total / maxTotal) * 100}%` }} />
-                </div>
-                <p className="text-[10px] text-title mt-0.5">{s.count} atend. · ticket {formatCurrency(s.ticket)}</p>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 
-        {/* Pizza */}
+        {/* Gráfico de Rosca (Donut Chart) com Centro Informativo */}
         {pieData.length > 0 && (
           <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-            <p className="text-[10px] font-bold uppercase text-title mb-3">Distribuição por Atendimentos</p>
-            <ResponsiveContainer width="100%" height={180}>
-              <PieChart>
-                <Pie data={pieData} dataKey="value" cx="50%" cy="50%" outerRadius={70} paddingAngle={2}>
-                  {pieData.map((_, i) => <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
-                </Pie>
-                <Tooltip formatter={(v: number) => [`${((v / totalApts) * 100).toFixed(1)}%`, '']} />
-              </PieChart>
-            </ResponsiveContainer>
-            <div className="space-y-1.5 mt-3">
-              {pieData.map((s, i) => (
-                <div key={s.name} className="flex items-center gap-2 text-xs">
-                  <div className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: PIE_COLORS[i % PIE_COLORS.length] }} />
-                  <span className="text-white flex-1 truncate">{s.name}</span>
-                  <span className="text-title font-bold">{((s.value / totalApts) * 100).toFixed(1)}%</span>
-                </div>
-              ))}
+            <p className="text-[10px] font-bold uppercase text-title mb-2 tracking-wider">Distribuição por Atendimentos</p>
+            <div className="relative h-[190px] w-full flex items-center justify-center">
+              <ResponsiveContainer width="100%" height={190}>
+                <PieChart>
+                  <Pie
+                    data={pieData}
+                    dataKey="value"
+                    cx="50%"
+                    cy="50%"
+                    innerRadius={55}
+                    outerRadius={78}
+                    paddingAngle={pieData.length > 1 ? 4 : 0}
+                    stroke="none"
+                  >
+                    {pieData.map((_, i) => (
+                      <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />
+                    ))}
+                  </Pie>
+                  <Tooltip
+                    content={({ active, payload }) => {
+                      if (!active || !payload || !payload.length) return null;
+                      const item = payload[0];
+                      const count = Number(item?.value ?? 0);
+                      const rev = Number(item?.payload?.revenue ?? 0);
+                      const pct = totalApts > 0 ? ((count / totalApts) * 100).toFixed(1) : '0.0';
+                      return (
+                        <div className="bg-[#0F1E35]/95 backdrop-blur-md border border-amber-500/30 rounded-xl px-3 py-2 shadow-xl pointer-events-none z-20">
+                          <p className="text-[11px] font-bold text-slate-300 mb-0.5">{item?.name}</p>
+                          <p className="text-xs font-black text-white">
+                            {count} {count === 1 ? 'atendimento' : 'atendimentos'} ({pct}%)
+                          </p>
+                          <p className="text-[11px] font-bold text-amber-400 mt-0.5">
+                            {formatCurrency(rev)}
+                          </p>
+                        </div>
+                      );
+                    }}
+                  />
+                </PieChart>
+              </ResponsiveContainer>
+
+              {/* Centro Informativo da Rosca */}
+              <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-center px-4">
+                <span className="text-xl font-black text-white leading-none">{totalApts}</span>
+                <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400 mt-0.5">
+                  {totalApts === 1 ? 'atend.' : 'atendimentos'}
+                </span>
+                <span className="text-[11px] font-extrabold text-amber-400 mt-0.5">
+                  {formatCurrency(totalRevenueServicos)}
+                </span>
+              </div>
+            </div>
+
+            <div className="divide-y divide-white/5 mt-2 pt-2 border-t border-white/5">
+              {pieData.map((s, i) => {
+                const pct = totalApts > 0 ? ((s.value / totalApts) * 100).toFixed(1).replace('.0', '') : '0';
+                return (
+                  <div key={s.name} className="flex items-center justify-between gap-2 py-1.5 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div
+                        className="w-3 h-3 rounded-full flex-shrink-0"
+                        style={{ backgroundColor: PIE_COLORS[i % PIE_COLORS.length] }}
+                      />
+                      <span className="text-white font-semibold truncate">{s.name}</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[11px] text-slate-400">
+                        {s.value} {s.value === 1 ? 'atend.' : 'atend.'}
+                      </span>
+                      <span className="text-white font-black min-w-[36px] text-right">{pct}%</span>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1619,11 +2064,14 @@ export const CaixaView: React.FC = () => {
   };
 
   const renderAgenda = () => {
+    // Base unificada de agendamentos válidos do período para Ocupação e Dias/Horários de Pico
+    const validPeriodApts = periodAppointments.filter(a => a.status !== 'canceled');
+    const baseApts = completedApts.length > 0 ? completedApts : validPeriodApts;
+
     // Ocupação do período
     const totalSlots = (() => {
       let count = 0;
       const d = new Date(dateRange.start);
-      // to offset timezone issues we add 12 hours here
       d.setHours(12);
       const end = new Date(dateRange.end);
       end.setHours(12);
@@ -1639,40 +2087,89 @@ export const CaixaView: React.FC = () => {
       }
       return count;
     })();
-    const usedSlots = completedApts.length + noShowApts.length;
-    const ocupacao = totalSlots > 0 ? Math.round((usedSlots / totalSlots) * 100) : 0;
-    const ocupacaoColor = ocupacao >= 70 ? '#34D399' : ocupacao >= 40 ? '#FBBF24' : '#F87171';
 
-    // Dias mais movimentados (filtrado)
+    const usedSlots = validPeriodApts.length > 0 ? validPeriodApts.length : completedApts.length;
+    const rawOcupacao = totalSlots > 0 ? (usedSlots / totalSlots) * 100 : 0;
+    const ocupacaoDisplay =
+      rawOcupacao > 0 && rawOcupacao < 1
+        ? rawOcupacao.toFixed(1).replace('.', ',')
+        : Math.round(rawOcupacao).toString();
+    const ocupacaoColor = rawOcupacao >= 70 ? '#34D399' : rawOcupacao >= 25 ? '#FBBF24' : '#F59E0B';
+
+    // Dias mais movimentados (usando a mesma base do período)
     const diasSemana = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
     const porDia = [0, 0, 0, 0, 0, 0, 0];
-    completedApts.forEach(a => {
-      const [y, m, d] = a.date.split('-').map(Number);
-      porDia[new Date(y, m - 1, d).getDay()]++;
+    baseApts.forEach(a => {
+      const cleanDate = (a.date || '').split('T')[0];
+      const [y, m, d] = cleanDate.split('-').map(Number);
+      if (y && m && d) {
+        porDia[new Date(y, m - 1, d).getDay()]++;
+      }
     });
     const maxDia = Math.max(...porDia, 1);
 
-    // Horários de pico (filtrado)
+    // Horários de pico por turno (Manhã 08h-12h, Tarde 12h-18h, Noite 18h-22h)
     const picoManha = [0, 0, 0, 0, 0, 0, 0];
     const picoTarde = [0, 0, 0, 0, 0, 0, 0];
     const picoNoite = [0, 0, 0, 0, 0, 0, 0];
-    completedApts.forEach(a => {
-      const [y, m, d] = a.date.split('-').map(Number);
-      const dow = new Date(y, m - 1, d).getDay();
-      const h = parseInt(a.time?.split(':') || '0');
-      if (h >= 8 && h < 12) picoManha[dow]++;
-      else if (h >= 12 && h < 17) picoTarde[dow]++;
-      else if (h >= 17 && h < 21) picoNoite[dow]++;
+    let countManha = 0;
+    let countTarde = 0;
+    let countNoite = 0;
+
+    baseApts.forEach(a => {
+      const cleanDate = (a.date || '').split('T')[0];
+      const [y, m, d] = cleanDate.split('-').map(Number);
+      const dow = y && m && d ? new Date(y, m - 1, d).getDay() : 0;
+      const h = parseInt((a.time || '0').split(':')[0] || '0', 10);
+      if (h < 12) {
+        picoManha[dow]++;
+        countManha++;
+      } else if (h >= 12 && h < 18) {
+        picoTarde[dow]++;
+        countTarde++;
+      } else {
+        picoNoite[dow]++;
+        countNoite++;
+      }
     });
-    const maxPico = Math.max(...picoManha, ...picoTarde, ...picoNoite, 1);
+
+    const totalTurnos = countManha + countTarde + countNoite;
+    const maxTurnoCount = Math.max(countManha, countTarde, countNoite);
+
+    const shiftCards = [
+      {
+        id: 'manha',
+        icon: '☀️',
+        label: 'Manhã',
+        range: '08h-12h',
+        count: countManha,
+        pct: totalTurnos > 0 ? Math.round((countManha / totalTurnos) * 100) : 0,
+      },
+      {
+        id: 'tarde',
+        icon: '🌤️',
+        label: 'Tarde',
+        range: '12h-18h',
+        count: countTarde,
+        pct: totalTurnos > 0 ? Math.round((countTarde / totalTurnos) * 100) : 0,
+      },
+      {
+        id: 'noite',
+        icon: '🌙',
+        label: 'Noite',
+        range: '18h-22h',
+        count: countNoite,
+        pct: totalTurnos > 0 ? Math.round((countNoite / totalTurnos) * 100) : 0,
+      },
+    ];
 
     // Para período === 'semana'
     const porDiaSemana = diasSemana.map((label, dow) => {
-      const count = completedApts.filter(a => {
-        const [y, m, d] = a.date.split('-').map(Number);
-        return new Date(y, m - 1, d).getDay() === dow;
+      const count = baseApts.filter(a => {
+        const cleanDate = (a.date || '').split('T')[0];
+        const [y, m, d] = cleanDate.split('-').map(Number);
+        return y && m && d && new Date(y, m - 1, d).getDay() === dow;
       }).length;
-      // data real do dia
       const diaReal = new Date(dateRange.start);
       diaReal.setHours(12);
       while (diaReal.getDay() !== dow) diaReal.setDate(diaReal.getDate() + 1);
@@ -1686,8 +2183,8 @@ export const CaixaView: React.FC = () => {
     // Para período === 'dia'
     const porHora = Array.from({ length: 13 }, (_, i) => {
       const h = i + 8;
-      const count = completedApts.filter(a => {
-        const hora = parseInt(a.time?.split(':') || '0');
+      const count = baseApts.filter(a => {
+        const hora = parseInt((a.time || '0').split(':')[0] || '0', 10);
         return hora === h;
       }).length;
       return { label: `${h}h`, h, count };
@@ -1695,23 +2192,96 @@ export const CaixaView: React.FC = () => {
     const maxHora = Math.max(...porHora.map(d => d.count), 1);
     const horaPico = porHora.reduce((max, cur) => cur.count > max.count ? cur : max, porHora[0]);
 
+    const renderShiftSummaryCards = (title: string, subtitle?: string) => (
+      <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <p className="text-[10px] font-bold uppercase text-title tracking-wider">{title}</p>
+            {subtitle && <p className="text-[10px] text-title/70 mt-0.5">{subtitle}</p>}
+          </div>
+          <span className="text-[10px] font-bold text-slate-400">
+            {totalTurnos} {totalTurnos === 1 ? 'atendimento' : 'atendimentos'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2.5">
+          {shiftCards.map(shift => {
+            const isChampion = shift.count > 0 && shift.count === maxTurnoCount;
+            return (
+              <div
+                key={shift.id}
+                className={`relative rounded-2xl p-3 border flex flex-col justify-between transition-all ${
+                  isChampion
+                    ? 'bg-amber-500/15 border-amber-500/40 shadow-[0_4px_14px_rgba(245,158,11,0.14)]'
+                    : 'bg-[#161F33]/80 border-white/8'
+                }`}
+              >
+                {isChampion && (
+                  <span className="absolute top-2.5 right-2.5 px-1.5 py-0.5 rounded-md bg-amber-500 text-slate-950 text-[9px] font-black uppercase tracking-wider leading-none">
+                    Pico
+                  </span>
+                )}
+
+                <div>
+                  <span className="text-sm leading-none block mb-1">{shift.icon}</span>
+                  <p className="text-xs font-black text-white leading-tight whitespace-nowrap">
+                    {shift.label}
+                  </p>
+                  <p className="text-[10px] font-semibold text-slate-400 mt-0.5 whitespace-nowrap">
+                    {shift.range}
+                  </p>
+                </div>
+
+                <div className="mt-3">
+                  <div className="flex items-baseline justify-between gap-1">
+                    <span className={`text-sm font-black whitespace-nowrap ${isChampion ? 'text-amber-400' : 'text-white'}`}>
+                      {shift.count} <span className="text-[10px] font-bold text-slate-300">atend.</span>
+                    </span>
+                    <span className={`text-[11px] font-extrabold whitespace-nowrap ${isChampion ? 'text-amber-300' : 'text-slate-400'}`}>
+                      {shift.pct}%
+                    </span>
+                  </div>
+                  <div className="w-full bg-primary/50 rounded-full h-1.5 mt-1.5 overflow-hidden">
+                    <div
+                      className={`h-1.5 rounded-full transition-all ${isChampion ? 'bg-amber-400' : 'bg-[#8B7CFF]'}`}
+                      style={{ width: `${shift.count > 0 ? Math.max(shift.pct, 8) : 0}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+
     return (
       <div className="space-y-4 pb-6">
-        {/* Ocupação */}
+        {/* Card Taxa de Ocupação Corrigido */}
         <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
           <div className="flex justify-between items-baseline mb-2">
-            <p className="text-[10px] font-bold uppercase text-title">Taxa de Ocupação</p>
-            <span className="text-2xl font-black" style={{ color: ocupacaoColor }}>{ocupacao}%</span>
+            <div>
+              <p className="text-[10px] font-bold uppercase text-title tracking-wider">Taxa de Ocupação</p>
+              <p className="text-[11px] text-slate-300 font-semibold mt-0.5">
+                <strong className="text-white">{usedSlots}</strong> de <strong className="text-white">{totalSlots}</strong> slots utilizados no período
+              </p>
+            </div>
+            <span className="text-2xl font-black" style={{ color: ocupacaoColor }}>{ocupacaoDisplay}%</span>
           </div>
-          <div className="w-full bg-primary/40 rounded-full h-3">
-            <div className="h-3 rounded-full transition-all" style={{ width: `${ocupacao}%`, backgroundColor: ocupacaoColor }} />
+          <div className="w-full bg-primary/40 rounded-full h-3 overflow-hidden">
+            <div
+              className="h-3 rounded-full transition-all"
+              style={{
+                width: `${usedSlots > 0 ? Math.max(Math.min(rawOcupacao, 100), 3) : 0}%`,
+                backgroundColor: ocupacaoColor
+              }}
+            />
           </div>
-          <p className="text-[11px] text-title mt-1">{usedSlots} de {totalSlots} slots utilizados</p>
         </div>
 
         {/* Impacto faltas */}
         {faltas > 0 && (
-          <div className="bg-red-500/10 border border-red-500/20  rounded-2xl p-4">
+          <div className="bg-red-500/10 border border-red-500/20 rounded-2xl p-4">
             <p className="text-[10px] font-bold uppercase text-[#F87171] mb-1">Impacto das Faltas</p>
             <p className="text-sm text-[#F87171] font-bold">
               {faltas} falta{faltas > 1 ? 's' : ''} × {formatCurrency(ticketMedio)} = <span className="text-lg font-black">{formatCurrency(faltas * ticketMedio)}</span> perdidos
@@ -1723,13 +2293,16 @@ export const CaixaView: React.FC = () => {
           <>
             {/* Dias movimentados */}
             <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-              <p className="text-[10px] font-bold uppercase text-title mb-3">Dias Mais Movimentados</p>
+              <p className="text-[10px] font-bold uppercase text-title mb-3 tracking-wider">Dias Mais Movimentados</p>
               <div className="space-y-2">
                 {diasSemana.map((d, i) => (
                   <div key={d} className="flex items-center gap-2">
-                    <span className="text-xs text-title w-8">{d}</span>
-                    <div className="flex-1 bg-primary/40 rounded-full h-2">
-                      <div className="bg-secondary h-2 rounded-full" style={{ width: `${(porDia[i] / maxDia) * 100}%` }} />
+                    <span className="text-xs text-title w-8 font-semibold">{d}</span>
+                    <div className="flex-1 bg-primary/40 rounded-full h-2 overflow-hidden">
+                      <div
+                        className="bg-secondary h-2 rounded-full transition-all"
+                        style={{ width: `${porDia[i] > 0 ? Math.max((porDia[i] / maxDia) * 100, 6) : 0}%` }}
+                      />
                     </div>
                     <span className="text-xs font-bold text-white w-6 text-right">{porDia[i]}</span>
                   </div>
@@ -1737,22 +2310,8 @@ export const CaixaView: React.FC = () => {
               </div>
             </div>
 
-            {/* Horários de pico */}
-            <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-              <p className="text-[10px] font-bold uppercase text-title mb-3">Horários de Pico</p>
-              <div className="grid grid-cols-8 gap-1 text-center">
-                <div className="text-[9px] text-title"></div>
-                {diasSemana.map(d => <div key={d} className="text-[9px] text-title font-bold">{d}</div>)}
-                {[{ label: 'Manhã', data: picoManha }, { label: 'Tarde', data: picoTarde }, { label: 'Noite', data: picoNoite }].map(row => (
-                  <React.Fragment key={row.label}>
-                    <div className="text-[9px] text-title flex items-center">{row.label}</div>
-                    {row.data.map((v, i) => (
-                      <div key={i} className="h-6 rounded" style={{ backgroundColor: `rgba(40,152,216,${v / maxPico})` }} />
-                    ))}
-                  </React.Fragment>
-                ))}
-              </div>
-            </div>
+            {/* Horários de pico por Turno */}
+            {renderShiftSummaryCards('Horários de Pico por Turno', 'Concentração de atendimentos por faixa de horário')}
           </>
         )}
 
@@ -1760,17 +2319,17 @@ export const CaixaView: React.FC = () => {
           <>
             {/* Movimento da Semana */}
             <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-              <p className="text-[10px] font-bold uppercase text-title mb-3">
+              <p className="text-[10px] font-bold uppercase text-title mb-3 tracking-wider">
                 Movimento da Semana
               </p>
               <div className="space-y-2">
                 {porDiaSemana.map(({ label, count, dentroDoRange }) => (
                   <div key={label} className={`flex items-center gap-2 ${!dentroDoRange ? 'opacity-30' : ''}`}>
-                    <span className="text-xs text-title w-8">{label}</span>
-                    <div className="flex-1 bg-primary/40 rounded-full h-2">
+                    <span className="text-xs text-title w-8 font-semibold">{label}</span>
+                    <div className="flex-1 bg-primary/40 rounded-full h-2 overflow-hidden">
                       <div
                         className="bg-secondary h-2 rounded-full transition-all"
-                        style={{ width: `${(count / maxDiaSemana) * 100}%` }}
+                        style={{ width: `${count > 0 ? Math.max((count / maxDiaSemana) * 100, 6) : 0}%` }}
                       />
                     </div>
                     <span className="text-xs font-bold text-white w-6 text-right">{count}</span>
@@ -1780,59 +2339,47 @@ export const CaixaView: React.FC = () => {
             </div>
 
             {/* Turnos da Semana */}
-            <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-              <p className="text-[10px] font-bold uppercase text-title mb-1">Turnos da Semana</p>
-              <p className="text-[9px] text-title/50 mb-3">Concentração de atendimentos por turno</p>
-              <div className="grid grid-cols-8 gap-1 text-center">
-                <div className="text-[9px] text-title"></div>
-                {diasSemana.map(d => <div key={d} className="text-[9px] text-title font-bold">{d}</div>)}
-                {[{ label: 'Manhã', data: picoManha }, { label: 'Tarde', data: picoTarde }, { label: 'Noite', data: picoNoite }].map(row => (
-                  <React.Fragment key={row.label}>
-                    <div className="text-[9px] text-title flex items-center">{row.label}</div>
-                    {row.data.map((v, i) => (
-                      <div key={i} className="h-6 rounded" style={{ backgroundColor: `rgba(40,152,216,${v / maxPico})` }} />
-                    ))}
-                  </React.Fragment>
-                ))}
-              </div>
-            </div>
+            {renderShiftSummaryCards('Turnos da Semana', 'Concentração de atendimentos por turno')}
           </>
         )}
 
         {periodo === 'dia' && (
-          <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
-            <div className="flex justify-between items-baseline mb-3">
-              <p className="text-[10px] font-bold uppercase text-title">Linha do Dia</p>
-              {horaPico && horaPico.count > 0 && (
-                <span className="text-[10px] font-bold text-secondary">
-                  Pico: {horaPico.label}
-                </span>
+          <>
+            {renderShiftSummaryCards('Turnos do Dia', 'Distribuição dos atendimentos de hoje')}
+            <div className="bg-surface rounded-2xl p-4 border border-white/8 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
+              <div className="flex justify-between items-baseline mb-3">
+                <p className="text-[10px] font-bold uppercase text-title tracking-wider">Linha do Dia</p>
+                {horaPico && horaPico.count > 0 && (
+                  <span className="text-[10px] font-bold text-secondary">
+                    Pico: {horaPico.label} ({horaPico.count} atend.)
+                  </span>
+                )}
+              </div>
+
+              {baseApts.length === 0 ? (
+                <p className="text-[11px] text-title text-center py-4">
+                  Nenhum atendimento neste dia
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {porHora.map(({ label, count }) => (
+                    <div key={label} className="flex items-center gap-2">
+                      <span className="text-[10px] text-title w-7">{label}</span>
+                      <div className="flex-1 bg-primary/40 rounded-full h-2 overflow-hidden">
+                        <div
+                          className="bg-secondary h-2 rounded-full transition-all"
+                          style={{ width: `${count > 0 ? Math.max((count / maxHora) * 100, 6) : 0}%` }}
+                        />
+                      </div>
+                      <span className="text-[10px] font-bold text-white w-4 text-right">
+                        {count > 0 ? count : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
-
-            {completedApts.length === 0 ? (
-              <p className="text-[11px] text-title text-center py-4">
-                Nenhum atendimento neste dia
-              </p>
-            ) : (
-              <div className="space-y-1.5">
-                {porHora.map(({ label, count }) => (
-                  <div key={label} className="flex items-center gap-2">
-                    <span className="text-[10px] text-title w-7">{label}</span>
-                    <div className="flex-1 bg-primary/40 rounded-full h-2">
-                      <div
-                        className="bg-secondary h-2 rounded-full transition-all"
-                        style={{ width: `${(count / maxHora) * 100}%` }}
-                      />
-                    </div>
-                    <span className="text-[10px] font-bold text-white w-4 text-right">
-                      {count > 0 ? count : ''}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          </>
         )}
       </div>
     );
@@ -1843,24 +2390,48 @@ export const CaixaView: React.FC = () => {
     const activeStaff = financeScope === 'staff' && selectedStaff
       ? [selectedStaff]
       : staff.filter(s => s.status === 'active');
-    
-    // Calcula comissões de cada staff no período selecionado
+
+    // Calcula comissões, já pago e pendente de cada staff no período selecionado
     const staffCommissions = activeStaff.map(s => {
-      // Agendamentos completos deste profissional no período
-      const sApts = completedApts.filter(a => a.staffId === s.id || a.staffId === s.userId);
-      // No-show deste profissional no período
-      const sNoShows = periodAppointments.filter(a => (a.staffId === s.id || a.staffId === s.userId) && a.status === 'no-show');
-      
+      const sApts = completedApts
+        .filter(a => a.staffId === s.id || (s.userId && a.staffId === s.userId) || (s.id && a.barberId === s.id))
+        .sort((a, b) => b.date.localeCompare(a.date) || (b.time || '').localeCompare(a.time || ''));
+
+      const sNoShows = periodAppointments.filter(
+        a => (a.staffId === s.id || (s.userId && a.staffId === s.userId) || (s.id && a.barberId === s.id)) && a.status === 'no-show'
+      );
+
       const gross = sApts.reduce((sum, a) => sum + (a.price || 0), 0);
       const commissionAmount = sApts.reduce((sum, a) => sum + ((a.price || 0) * ((s.commissionRate || 0) / 100)), 0);
+
+      // Comissões já pagas neste período registradas em transactions
+      const txPaidAmount = allTxNoPeriodo
+        .filter(t => {
+          if (t.type !== 'expense') return false;
+          const isComm =
+            t.category === ('commission' as any) ||
+            t.description?.toLowerCase().includes('comissão') ||
+            t.description?.toLowerCase().includes('comissao');
+          if (!isComm) return false;
+          if (t.staffId && (t.staffId === s.id || (s.userId && t.staffId === s.userId))) return true;
+          if (s.name && t.description?.toLowerCase().includes(s.name.toLowerCase())) return true;
+          return false;
+        })
+        .reduce((sum, t) => sum + (t.amount || 0), 0);
+
+      const periodStaffKey = `${s.id}_${dateRange.start}_${dateRange.end}`;
+      const paidAmount = Math.max(txPaidAmount, localPaidCommissions[periodStaffKey] || 0);
+      const pendingAmount = Math.max(0, Number((commissionAmount - paidAmount).toFixed(2)));
       const net = gross - commissionAmount;
       const totalServices = sApts.length;
       const ticket = totalServices > 0 ? gross / totalServices : 0;
-      
+
       return {
         staff: s,
         gross,
         commissionAmount,
+        paidAmount,
+        pendingAmount,
         net,
         totalServices,
         noShowCount: sNoShows.length,
@@ -1872,32 +2443,58 @@ export const CaixaView: React.FC = () => {
     // Totais consolidados da equipe
     const totalGross = staffCommissions.reduce((sum, item) => sum + item.gross, 0);
     const totalCommissions = staffCommissions.reduce((sum, item) => sum + item.commissionAmount, 0);
+    const totalPaid = staffCommissions.reduce((sum, item) => sum + item.paidAmount, 0);
+    const totalPending = staffCommissions.reduce((sum, item) => sum + item.pendingAmount, 0);
     const totalNet = staffCommissions.reduce((sum, item) => sum + item.net, 0);
     const totalServices = staffCommissions.reduce((sum, item) => sum + item.totalServices, 0);
 
-    const handlePayCommission = async (item: typeof staffCommissions[0]) => {
-      if (item.commissionAmount <= 0) return;
-      
-      const confirmPay = window.confirm(
-        `Deseja registrar o pagamento de comissão para ${item.staff.name} no valor de ${formatCurrency(item.commissionAmount)}?\n\nIsso criará uma despesa no extrato do caixa.`
-      );
-      
-      if (confirmPay) {
+    const handleExecutePayCommission = async (item: typeof staffCommissions[0]) => {
+      const amountToPay = item.pendingAmount;
+      if (amountToPay <= 0 || payingCommissionStaffId === item.staff.id) return;
+
+      const periodStaffKey = `${item.staff.id}_${dateRange.start}_${dateRange.end}`;
+      setPayingCommissionStaffId(item.staff.id);
+
+      const todayIso = (() => {
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      })();
+      const txDateStr = (todayIso >= dateRange.start && todayIso <= dateRange.end)
+        ? `${todayIso}T12:00:00`
+        : `${dateRange.end}T12:00:00`;
+
+      try {
         try {
           await addTransaction({
             type: 'expense',
-            amount: item.commissionAmount,
+            amount: amountToPay,
             category: 'commission' as any,
             description: `Comissão paga: ${item.staff.name} (${getPeriodLabel()})`,
-            date: `${dateRange.end}T12:00:00`,
+            date: txDateStr,
             staffId: item.staff.id,
           });
-          setCommissionPaymentSuccess(`Comissão de ${formatCurrency(item.commissionAmount)} paga para ${item.staff.name} registrada com sucesso!`);
-          setTimeout(() => setCommissionPaymentSuccess(null), 4000);
-        } catch (err) {
-          console.error("Erro ao registrar pagamento de comissão:", err);
-          alert("Não foi possível registrar o pagamento da comissão.");
+        } catch {
+          await addTransaction({
+            type: 'expense',
+            amount: amountToPay,
+            category: 'other',
+            description: `Comissão paga: ${item.staff.name} (${getPeriodLabel()})`,
+            date: txDateStr,
+            staffId: item.staff.id,
+          });
         }
+
+        setLocalPaidCommissions(prev => ({
+          ...prev,
+          [periodStaffKey]: (prev[periodStaffKey] || item.paidAmount) + amountToPay
+        }));
+        setConfirmingCommissionStaffId(null);
+        setCommissionPaymentSuccess(`Pagamento de ${formatCurrency(amountToPay)} para ${item.staff.name} registrado com sucesso!`);
+        setTimeout(() => setCommissionPaymentSuccess(null), 4000);
+      } catch (err) {
+        console.error("Erro ao registrar pagamento de comissão:", err);
+      } finally {
+        setPayingCommissionStaffId(null);
       }
     };
 
@@ -1913,6 +2510,7 @@ export const CaixaView: React.FC = () => {
       );
     }
 
+    // ── SUB-TELA: DETALHAMENTO DO PROFISSIONAL ──
     if (selectedStaffForCommission) {
       const details = staffCommissions.find(sc => sc.staff.id === selectedStaffForCommission.id);
       if (!details) {
@@ -1920,120 +2518,166 @@ export const CaixaView: React.FC = () => {
         return null;
       }
 
+      const ocupacaoRate = details.totalServices + details.noShowCount > 0
+        ? Math.round((details.totalServices / (details.totalServices + details.noShowCount)) * 100)
+        : 100;
+      const isConfirmingDetail = confirmingCommissionStaffId === details.staff.id;
+      const isPayingDetail = payingCommissionStaffId === details.staff.id;
+
       return (
-        <div className="flex flex-col gap-6 animate-in fade-in slide-in-from-bottom-4 duration-300">
-          {/* Header Voltar */}
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setSelectedStaffForCommission(null)}
-              className="p-2 rounded-xl bg-surface hover:bg-white/10 text-white transition-colors border border-white/5"
-            >
-              <ChevronLeft size={20} />
-            </button>
-            <div>
-              <h3 className="text-lg font-black text-white">{details.staff.name}</h3>
-              <p className="text-[10px] text-title uppercase tracking-widest font-bold">Detalhamento de Comissões e Produtividade</p>
+        <div className="flex flex-col gap-3.5 pb-6">
+          {/* Toast de Sucesso */}
+          {commissionPaymentSuccess && (
+            <div className="bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 shadow-md">
+              <Check size={15} className="text-emerald-400 shrink-0" />
+              <span className="flex-1">{commissionPaymentSuccess}</span>
             </div>
-          </div>
-
-          {/* Bento Produtividade */}
-          <div className="grid grid-cols-2 gap-3">
-            <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-              <span className="text-[10px] font-bold text-title uppercase tracking-widest">Faturamento Bruto</span>
-              <div>
-                <h4 className="text-xl font-black text-white mt-1">{formatCurrency(details.gross)}</h4>
-                <p className="text-[10px] text-emerald-400 font-bold mt-0.5">Gerado pelo profissional</p>
-              </div>
-            </div>
-
-            <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-              <span className="text-[10px] font-bold text-title uppercase tracking-widest font-bold">Comissão ({details.staff.commissionRate}%)</span>
-              <div>
-                <h4 className="text-xl font-black text-[#F43F5E] mt-1">{formatCurrency(details.commissionAmount)}</h4>
-                <p className="text-[10px] text-[#FDA4AF] font-bold mt-0.5">Valor devido</p>
-              </div>
-            </div>
-
-            <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-              <span className="text-[10px] font-bold text-title uppercase tracking-widest">Líquido Salão</span>
-              <div>
-                <h4 className="text-xl font-black text-[#34D399] mt-1">{formatCurrency(details.net)}</h4>
-                <p className="text-[10px] text-[#A7F3D0] font-bold mt-0.5">Fração retida</p>
-              </div>
-            </div>
-
-            <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-              <span className="text-[10px] font-bold text-title uppercase tracking-widest">Ticket Médio</span>
-              <div>
-                <h4 className="text-xl font-black text-white mt-1">{formatCurrency(details.ticket)}</h4>
-                <p className="text-[10px] text-blue-300 font-bold mt-0.5">Por serviço</p>
-              </div>
-            </div>
-          </div>
-
-          {/* Atendimentos e Faltas (Métricas de Produtividade) */}
-          <div className="bg-surface rounded-3xl p-5 border border-white/5">
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider mb-4">Métricas de Produtividade</h4>
-            <div className="flex gap-4 items-center justify-around">
-              <div className="text-center">
-                <span className="text-[10px] font-bold text-title uppercase tracking-widest">Atendimentos</span>
-                <p className="text-3xl font-black text-[#818CF8] mt-1">{details.totalServices}</p>
-                <p className="text-[10px] text-title/70 mt-1">Concluídos</p>
-              </div>
-              
-              <div className="h-10 w-px bg-white/10" />
-
-              <div className="text-center">
-                <span className="text-[10px] font-bold text-title uppercase tracking-widest">Faltas (No-show)</span>
-                <p className="text-3xl font-black text-[#F87171] mt-1">{details.noShowCount}</p>
-                <p className="text-[10px] text-title/70 mt-1">Ausentes</p>
-              </div>
-
-              <div className="h-10 w-px bg-white/10" />
-
-              <div className="text-center">
-                <span className="text-[10px] font-bold text-title uppercase tracking-widest">Ocupação / Taxa</span>
-                <p className="text-3xl font-black text-white mt-1">
-                  {details.totalServices + details.noShowCount > 0 
-                    ? `${Math.round((details.totalServices / (details.totalServices + details.noShowCount)) * 100)}%`
-                    : '100%'}
-                </p>
-                <p className="text-[10px] text-title/70 mt-1">Aproveitamento</p>
-              </div>
-            </div>
-          </div>
-
-          {/* Botão de Registro de Pagamento */}
-          {details.commissionAmount > 0 && (
-            <button
-              onClick={() => handlePayCommission(details)}
-              className="w-full flex items-center justify-center gap-2 py-4 bg-secondary text-white font-bold rounded-2xl hover:bg-secondary/90 transition-all shadow-md text-sm cursor-pointer border-none"
-            >
-              <CircleDollarSign size={18} />
-              Registrar Pagamento de Comissão ({formatCurrency(details.commissionAmount)})
-            </button>
           )}
 
-          {/* Lista de Atendimentos Realizados */}
-          <div className="bg-surface rounded-3xl p-5 border border-white/5 flex flex-col gap-3">
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider mb-2">Serviços Realizados no Período</h4>
-            {details.appointments.length === 0 ? (
-              <p className="text-xs text-title text-center py-4">Nenhum atendimento completo no período.</p>
+          {/* 1. Card de Resumo de Repasse no TOPO (Acima da Dobra) */}
+          <div className="bg-[#161F33] rounded-2xl p-3.5 border border-[#8B7CFF]/30 shadow-lg flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                <CircleDollarSign size={13} className="text-[#A599FF]" />
+                Resumo de Repasse ({getPeriodLabel()})
+              </span>
+              <span className="text-[10px] font-bold text-slate-400">
+                {details.totalServices} {details.totalServices === 1 ? 'atendimento' : 'atendimentos'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 bg-[#0F172A]/60 p-2.5 rounded-xl border border-white/5 text-center">
+              <div className="flex flex-col">
+                <span className="text-[9px] font-bold text-slate-400 uppercase tracking-tight">Comissão Total</span>
+                <span className="text-sm font-black text-[#A599FF] mt-0.5">{formatCurrency(details.commissionAmount)}</span>
+              </div>
+              <div className="flex flex-col border-x border-white/5 px-1">
+                <span className="text-[9px] font-bold text-slate-400 uppercase tracking-tight">Já Pago</span>
+                <span className="text-sm font-black text-emerald-400 mt-0.5">{formatCurrency(details.paidAmount)}</span>
+              </div>
+              <div className="flex flex-col">
+                <span className="text-[9px] font-bold text-slate-400 uppercase tracking-tight">Pendente a Pagar</span>
+                <span className={`text-sm font-black mt-0.5 ${details.pendingAmount > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                  {formatCurrency(details.pendingAmount)}
+                </span>
+              </div>
+            </div>
+
+            {/* Ação de Pagamento ou Status Pago no Topo */}
+            {details.pendingAmount > 0 ? (
+              isConfirmingDetail ? (
+                <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 flex flex-col gap-2.5">
+                  <p className="text-xs font-bold text-amber-200 text-center">
+                    Confirmar pagamento de <span className="text-white font-black">{formatCurrency(details.pendingAmount)}</span> para <span className="text-white font-black">{details.staff.name}</span>?
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isPayingDetail}
+                      onClick={() => handleExecutePayCommission(details)}
+                      className="flex-1 py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer border-none"
+                    >
+                      <Check size={14} strokeWidth={3} />
+                      <span>{isPayingDetail ? 'Registrando...' : 'Confirmar'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isPayingDetail}
+                      onClick={() => setConfirmingCommissionStaffId(null)}
+                      className="py-2 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 font-bold text-xs transition-colors cursor-pointer border-none"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingCommissionStaffId(details.staff.id)}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-white font-black rounded-xl transition-all shadow-md shadow-amber-500/20 text-xs cursor-pointer border-none"
+                >
+                  <CircleDollarSign size={16} />
+                  <span>Registrar Pagamento de Comissão ({formatCurrency(details.pendingAmount)})</span>
+                </button>
+              )
             ) : (
-              <div className="flex flex-col gap-3">
+              <div className="w-full py-2 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-xs font-extrabold flex items-center justify-center gap-1.5">
+                <Check size={14} strokeWidth={3} />
+                <span>✓ Todas as comissões deste período foram pagas</span>
+              </div>
+            )}
+          </div>
+
+          {/* 2. Cards Compactos de Métricas (p-3) */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+              <span className="text-[9px] font-bold text-title uppercase tracking-wider truncate">Fat. Bruto</span>
+              <p className="text-sm font-black text-white mt-1 truncate">{formatCurrency(details.gross)}</p>
+            </div>
+
+            <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+              <span className="text-[9px] font-bold text-title uppercase tracking-wider truncate">Líquido Salão</span>
+              <p className="text-sm font-black text-[#34D399] mt-1 truncate">{formatCurrency(details.net)}</p>
+            </div>
+
+            <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+              <span className="text-[9px] font-bold text-title uppercase tracking-wider truncate">Ticket Médio</span>
+              <p className="text-sm font-black text-amber-400 mt-1 truncate">{formatCurrency(details.ticket)}</p>
+            </div>
+
+            <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+              <span className="text-[9px] font-bold text-title uppercase tracking-wider truncate">Atendimentos</span>
+              <p className="text-sm font-black text-[#818CF8] mt-1">{details.totalServices}</p>
+            </div>
+
+            <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+              <span className="text-[9px] font-bold text-title uppercase tracking-wider truncate">Faltas</span>
+              <p className="text-sm font-black text-rose-400 mt-1">{details.noShowCount}</p>
+            </div>
+
+            <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+              <span className="text-[9px] font-bold text-title uppercase tracking-wider truncate">Ocupação</span>
+              <p className="text-sm font-black text-white mt-1">{ocupacaoRate}%</p>
+            </div>
+          </div>
+
+          {/* 3. Lista "Serviços Realizados no Período" no Padrão Compacto */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between px-1">
+              <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                Serviços Realizados no Período
+              </h4>
+              <span className="text-[10px] font-semibold text-slate-500">
+                {details.appointments.length} {details.appointments.length === 1 ? 'item' : 'itens'}
+              </span>
+            </div>
+
+            {details.appointments.length === 0 ? (
+              <div className="bg-[#161F33]/90 border border-white/10 rounded-2xl p-6 text-center">
+                <p className="text-xs text-title">Nenhum atendimento concluído neste período.</p>
+              </div>
+            ) : (
+              <div className="bg-[#161F33]/90 border border-white/10 rounded-2xl divide-y divide-white/5 overflow-hidden shadow-sm">
                 {details.appointments.map(a => {
-                  const itemCommission = (a.price || 0) * (details.staff.commissionRate / 100);
+                  const itemCommission = (a.price || 0) * ((details.staff.commissionRate || 0) / 100);
+                  const dateShort = a.date ? a.date.split('-').reverse().slice(0, 2).join('/') : '';
                   return (
-                    <div key={a.id} className="flex justify-between items-center bg-background/50 p-3 rounded-2xl border border-white/5">
-                      <div className="min-w-0 flex-1 pr-2">
-                        <p className="text-xs font-black text-white truncate">{a.clientName}</p>
-                        <p className="text-[10px] text-title font-semibold mt-0.5 truncate">
-                          {a.service} — {a.date.split('-').reverse().slice(0, 2).join('/')} às {a.time}
+                    <div key={a.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-white truncate leading-snug">
+                          {a.service || 'Atendimento'}
+                        </p>
+                        <p className="text-[11px] text-slate-400 truncate leading-tight mt-0.5">
+                          {dateShort}{a.time ? ` às ${a.time}` : ''} • Cliente: <span className="text-slate-300 font-medium">{a.clientName || 'Cliente'}</span>
                         </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <p className="text-xs font-black text-emerald-400">{formatCurrency(a.price)}</p>
-                        <p className="text-[10px] text-title mt-0.5">Comissão: <span className="font-bold text-[#FDA4AF]">{formatCurrency(itemCommission)}</span></p>
+                        <p className="text-xs font-extrabold text-emerald-400 whitespace-nowrap">
+                          {formatCurrency(a.price || 0)}
+                        </p>
+                        <p className="text-[10px] text-slate-400 mt-0.5 whitespace-nowrap">
+                          Comissão: <span className="font-bold text-[#A599FF]">{formatCurrency(itemCommission)}</span>
+                        </p>
                       </div>
                     </div>
                   );
@@ -2045,79 +2689,206 @@ export const CaixaView: React.FC = () => {
       );
     }
 
+    // ── TELA PRINCIPAL: CONSOLIDAÇÃO + LISTA DE PROFISSIONAIS ──
     return (
-      <div className="flex flex-col gap-6 animate-in fade-in slide-in-from-bottom-4 duration-300">
+      <div className="flex flex-col gap-3.5 pb-6">
         {/* Toast de Sucesso */}
         {commissionPaymentSuccess && (
-          <div className="bg-emerald-500 text-white p-4 rounded-2xl text-xs font-bold flex items-center gap-2 shadow-lg animate-in fade-in slide-in-from-top-4">
+          <div className="bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 shadow-md">
+            <Check size={15} className="text-emerald-400 shrink-0" />
             <span className="flex-1">{commissionPaymentSuccess}</span>
           </div>
         )}
 
-        {/* Bento Resumo Consolidado */}
-        <div className="bg-surface rounded-3xl p-5 border border-white/5">
-          <p className="text-[10px] font-bold text-title uppercase tracking-widest mb-3">Consolidado da Equipe</p>
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <span className="text-[9px] text-title uppercase font-bold tracking-widest">Faturamento Bruto</span>
-              <p className="text-2xl font-black text-white mt-1">{formatCurrency(totalGross)}</p>
+        {/* 1. Card de "Consolidação da Equipe" Compacto (Grid 2x2 enxuto) */}
+        <div className="bg-[#161F33] p-3.5 rounded-2xl border border-white/10 shadow-md">
+          <div className="flex items-center justify-between mb-2.5">
+            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+              Consolidação da Equipe
+            </p>
+            <span className="text-[10px] font-bold text-slate-400">
+              <strong className="text-[#818CF8]">{totalServices}</strong> atend. • Pago: <strong className="text-emerald-400">{formatCurrency(totalPaid)}</strong>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="bg-[#0F172A]/50 rounded-xl px-3 py-2 border border-white/5">
+              <span className="text-[9px] text-slate-400 uppercase font-bold tracking-wider block truncate">Faturamento Bruto</span>
+              <p className="text-base font-black text-white mt-0.5 leading-tight">{formatCurrency(totalGross)}</p>
             </div>
-            <div>
-              <span className="text-[9px] text-title uppercase font-bold tracking-widest">Total Comissões</span>
-              <p className="text-2xl font-black text-[#F43F5E] mt-1">{formatCurrency(totalCommissions)}</p>
+
+            <div className="bg-[#0F172A]/50 rounded-xl px-3 py-2 border border-white/5">
+              <span className="text-[9px] text-slate-400 uppercase font-bold tracking-wider block truncate">Total Comissões (Geradas)</span>
+              <p className="text-base font-black text-[#A599FF] mt-0.5 leading-tight">{formatCurrency(totalCommissions)}</p>
             </div>
-            <div>
-              <span className="text-[9px] text-title uppercase font-bold tracking-widest">Líquido Salão</span>
-              <p className="text-2xl font-black text-[#34D399] mt-1">{formatCurrency(totalNet)}</p>
+
+            <div className="bg-[#0F172A]/50 rounded-xl px-3 py-2 border border-white/5">
+              <span className="text-[9px] text-slate-400 uppercase font-bold tracking-wider block truncate">Líquido Salão</span>
+              <p className="text-base font-black text-[#34D399] mt-0.5 leading-tight">{formatCurrency(totalNet)}</p>
             </div>
-            <div>
-              <span className="text-[9px] text-title uppercase font-bold tracking-widest">Atendimentos</span>
-              <p className="text-2xl font-black text-[#818CF8] mt-1">{totalServices}</p>
+
+            <div className={`rounded-xl px-3 py-2 border ${
+              totalPending > 0
+                ? 'bg-amber-500/10 border-amber-500/30'
+                : 'bg-emerald-500/10 border-emerald-500/25'
+            }`}>
+              <span className={`text-[9px] uppercase font-bold tracking-wider block truncate ${
+                totalPending > 0 ? 'text-amber-300' : 'text-emerald-300'
+              }`}>
+                Pendente a Pagar
+              </span>
+              <p className={`text-base font-black mt-0.5 leading-tight ${
+                totalPending > 0 ? 'text-amber-400' : 'text-emerald-400'
+              }`}>
+                {formatCurrency(totalPending)}
+              </p>
             </div>
           </div>
         </div>
 
-        {/* Lista de Membros */}
-        <div className="flex flex-col gap-3">
-          <p className="text-[10px] font-bold text-title uppercase tracking-widest px-1">Faturamento e Comissão por Profissional</p>
-          {staffCommissions.map(item => (
-            <div
-              key={item.staff.id}
-              onClick={() => setSelectedStaffForCommission(item.staff)}
-              className="bg-surface hover:bg-white/5 active:scale-[0.99] transition-all rounded-3xl p-4 border border-white/5 flex items-center justify-between cursor-pointer"
-            >
-              {/* Avatar e Infos */}
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-11 h-11 rounded-full bg-background overflow-hidden flex items-center justify-center text-secondary border border-secondary shrink-0">
-                  {item.staff.photo ? (
-                    <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
+        {/* 2. Lista de Profissionais com Pagamento Rápido Inline */}
+        <div className="flex flex-col gap-2.5">
+          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-1">
+            Faturamento e Comissão por Profissional
+          </p>
+
+          {staffCommissions.map(item => {
+            const isConfirming = confirmingCommissionStaffId === item.staff.id;
+            const isPaying = payingCommissionStaffId === item.staff.id;
+
+            return (
+              <div
+                key={item.staff.id}
+                onClick={() => {
+                  resetFinanceScroll('instant');
+                  setSelectedStaffForCommission(item.staff);
+                  setConfirmingCommissionStaffId(null);
+                }}
+                className="bg-[#161F33]/95 hover:bg-[#1B263E] transition-colors rounded-2xl p-3.5 border border-white/10 shadow-sm cursor-pointer flex flex-col gap-2.5"
+              >
+                {/* Linha Superior: Avatar, Nome, Badge % Comissão, Atendimentos e A Pagar */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-10 h-10 rounded-full bg-background overflow-hidden flex items-center justify-center text-secondary border border-secondary/70 shrink-0">
+                      {item.staff.photo ? (
+                        <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
+                      ) : (
+                        <span className="text-xs font-black uppercase">{getInitials(item.staff.name)}</span>
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-sm font-black text-white truncate">{item.staff.name}</p>
+                        <span className="px-1.5 py-0.5 rounded-md bg-[#8B7CFF]/15 border border-[#8B7CFF]/30 text-[#C4BCFF] text-[9px] font-extrabold shrink-0">
+                          {item.staff.commissionRate || 0}%
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 font-semibold mt-0.5 truncate">
+                        <span className="text-[#818CF8] font-bold">{item.totalServices}</span> {item.totalServices === 1 ? 'atendimento' : 'atendimentos'} • Bruto: <span className="text-slate-200 font-bold">{formatCurrency(item.gross)}</span>
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Destaque A Pagar + Já Pago */}
+                  <div className="text-right shrink-0 pl-1">
+                    <p className="text-[10px] uppercase tracking-wider font-bold text-slate-400">
+                      A pagar
+                    </p>
+                    <p className={`text-sm font-black leading-tight mt-0.5 ${
+                      item.pendingAmount > 0 ? 'text-amber-400' : 'text-emerald-400'
+                    }`}>
+                      {formatCurrency(item.pendingAmount)}
+                    </p>
+                    <span className="text-[10px] text-emerald-400/90 font-semibold block mt-0.5">
+                      Já pago: {formatCurrency(item.paidAmount)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Linha Inferior: Ações Rápidas ou Confirmação Inline */}
+                <div
+                  className="pt-2.5 border-t border-white/8"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {isConfirming && item.pendingAmount > 0 ? (
+                    <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 flex flex-col gap-2">
+                      <p className="text-[11px] font-bold text-amber-200 text-center">
+                        Confirmar pagamento de <span className="text-white font-black">{formatCurrency(item.pendingAmount)}</span> para <span className="text-white font-black">{formatShortName(item.staff.name)}</span>?
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={isPaying}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleExecutePayCommission(item);
+                          }}
+                          className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs flex items-center justify-center gap-1 transition-colors cursor-pointer border-none"
+                        >
+                          <Check size={13} strokeWidth={3} />
+                          <span>{isPaying ? 'Salvando...' : 'Confirmar'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isPaying}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmingCommissionStaffId(null);
+                          }}
+                          className="py-1.5 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 font-bold text-xs transition-colors cursor-pointer border-none"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
                   ) : (
-                    <span className="text-sm font-black uppercase">{getInitials(item.staff.name)}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          resetFinanceScroll('instant');
+                          setSelectedStaffForCommission(item.staff);
+                          setConfirmingCommissionStaffId(null);
+                        }}
+                        className="py-1.5 px-2.5 rounded-xl bg-white/[0.04] hover:bg-white/10 border border-white/10 text-[11px] font-bold text-slate-300 hover:text-white flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <span>Ver extrato / Detalhes</span>
+                        <ChevronRight size={13} className="text-slate-400" />
+                      </button>
+
+                      {item.pendingAmount > 0 ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmingCommissionStaffId(item.staff.id);
+                          }}
+                          className="py-1.5 px-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-white font-black text-xs shadow-md shadow-amber-500/20 flex items-center gap-1 transition-all active:scale-[0.98] cursor-pointer border-none"
+                        >
+                          <span>$ Pagar {formatCurrency(item.pendingAmount)}</span>
+                        </button>
+                      ) : (
+                        <span className="py-1 px-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-[11px] font-extrabold flex items-center gap-1">
+                          <Check size={12} strokeWidth={3} />
+                          <span>{item.paidAmount > 0 ? 'Em dia (Pago)' : 'Comissão em dia'}</span>
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-black text-white truncate">{item.staff.name}</p>
-                  <p className="text-[10px] text-title font-bold mt-0.5">
-                    {item.staff.commissionRate}% de comissão • <span className="text-[#818CF8]">{item.totalServices} atendimentos</span>
-                  </p>
-                </div>
               </div>
-
-              {/* Valores rápidos */}
-              <div className="text-right shrink-0 pl-2">
-                <p className="text-xs text-title font-bold">A pagar</p>
-                <p className="text-sm font-black text-[#F43F5E] mt-0.5">{formatCurrency(item.commissionAmount)}</p>
-                <span className="text-[9px] text-emerald-400 font-semibold mt-0.5 block">Bruto: {formatCurrency(item.gross)}</span>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     );
   };
 
   const renderDiagnosticoRelatorios = () => {
-    const activeStaff = staff.filter(s => s.status === 'active');
+    const activeStaff = financeScope === 'staff' && selectedStaff
+      ? [selectedStaff]
+      : staff.filter(s => s.status === 'active');
     
     // Agendamentos por status no período
     const totalAptsCount = periodAppointments.length;
@@ -2127,9 +2898,12 @@ export const CaixaView: React.FC = () => {
     
     // Métricas por profissional
     const staffMetrics = activeStaff.map(s => {
-      const sCompleted = completedApts.filter(a => a.staffId === s.id || a.staffId === s.userId);
-      const sNoShows = noShowApts.filter(a => a.staffId === s.id || a.staffId === s.userId);
-      const sPending = periodAppointments.filter(a => (a.staffId === s.id || a.staffId === s.userId) && a.status === 'pending');
+      const matchesStaff = (a: any) =>
+        a.staffId === s.id || (s.userId && a.staffId === s.userId) || (s.id && a.barberId === s.id);
+
+      const sCompleted = completedApts.filter(matchesStaff);
+      const sNoShows = noShowApts.filter(matchesStaff);
+      const sPending = periodAppointments.filter(a => matchesStaff(a) && a.status === 'pending');
       const sTotal = sCompleted.length + sNoShows.length + sPending.length;
       
       const grossRevenue = sCompleted.reduce((sum, a) => sum + (a.price || 0), 0);
@@ -2203,7 +2977,6 @@ export const CaixaView: React.FC = () => {
 
     if (staffMetrics.length > 1 && avgGross > 0) {
       staffMetrics.forEach(m => {
-        // Queda expressiva de faturamento (menor que 50% da média)
         if (m.gross < avgGross * 0.5 && m.completed > 0) {
           alerts.push({
             id: `low-revenue-${m.staff.id}`,
@@ -2214,7 +2987,6 @@ export const CaixaView: React.FC = () => {
           });
         }
         
-        // Produtividade/Presença abaixo da média do salão
         const overallPresenca = (completedAptsCount + noShowAptsCount) > 0 
           ? (completedAptsCount / (completedAptsCount + noShowAptsCount)) * 100 
           : 100;
@@ -2255,7 +3027,6 @@ export const CaixaView: React.FC = () => {
         }
       });
 
-      // Procurar horários úteis típicos com movimento nulo ou de apenas 1 atendimento
       const businessHours = [9, 10, 11, 13, 14, 15, 16, 17];
       const lowTrafficHours = businessHours.filter(h => (hourCounts[h] || 0) <= (completedAptsCount * 0.05));
       
@@ -2271,7 +3042,7 @@ export const CaixaView: React.FC = () => {
       }
     }
 
-    // 7. Alerta Comercial: Atenção para o período selecionado
+    // 7. Alerta Comercial: Agendamentos pendentes de baixa no período
     if (completedAptsCount === 0 && totalAptsCount > 0) {
       alerts.push({
         id: 'no-completed-apts',
@@ -2280,14 +3051,6 @@ export const CaixaView: React.FC = () => {
         description: `Existem ${totalAptsCount} agendamentos no período selecionado, mas nenhum foi marcado como concluído até o momento.`,
         recommendation: 'Certifique-se de finalizar os agendamentos realizados no painel da Agenda para atualizar o caixa e os relatórios financeiros do salão.'
       });
-    } else if (totalAptsCount === 0) {
-      alerts.push({
-        id: 'zero-operational-activity',
-        type: 'info',
-        title: 'Período sem Atividade Operacional',
-        description: 'Não foram encontrados agendamentos registrados no período atual.',
-        recommendation: 'Use o link de agendamento online para divulgar o salão aos seus clientes e preencher o cronograma.'
-      });
     }
 
     // Rankings de Destaque
@@ -2295,12 +3058,7 @@ export const CaixaView: React.FC = () => {
     const topProdutividade = staffMetrics.length > 0 ? [...staffMetrics].filter(m => m.total > 0).sort((a, b) => b.utilizationRate - a.utilizationRate)[0] : null;
     const topTicket = staffMetrics.length > 0 ? [...staffMetrics].filter(m => m.completed > 0).sort((a, b) => b.avgTicket - a.avgTicket)[0] : null;
 
-    // Dados para gráfico do Recharts (Faturamento vs Comissão por Profissional)
-    const chartData = staffMetrics.map(item => ({
-      name: item.staff.name.split(' ')[0], // Apenas primeiro nome para caber no gráfico
-      Faturamento: item.gross,
-      Comissão: item.commission
-    }));
+    const maxStaffGross = Math.max(...staffMetrics.map(m => Math.max(m.gross, m.commission)), 1);
 
     // --- GERAÇÃO DE RECOMENDAÇÕES OPERACIONAIS ACIONÁVEIS ---
     const recsList: Array<{
@@ -2315,7 +3073,6 @@ export const CaixaView: React.FC = () => {
       meta?: any;
     }> = [];
 
-    // 1. Ativar confirmação preventiva para períodos com alto no-show
     if (overallNoShowRate > 15 && noShowAptsCount >= 2) {
       recsList.push({
         id: 'rec-preventive-confirmation',
@@ -2328,7 +3085,6 @@ export const CaixaView: React.FC = () => {
       });
     }
 
-    // 2. Sugerir cobrança de sinal em períodos críticos
     const hasHighValueServicesNoShow = periodAppointments.some(a => a.status === 'no-show' && a.price >= 80);
     if (overallNoShowRate > 10 || hasHighValueServicesNoShow) {
       recsList.push({
@@ -2342,7 +3098,6 @@ export const CaixaView: React.FC = () => {
       });
     }
 
-    // 3. Recomendar revisão de escala em profissionais com baixa presença (apenas Admin/Dono)
     if (isAdmin) {
       staffMetrics.forEach(m => {
         if (m.total >= 3 && m.utilizationRate < 75) {
@@ -2360,7 +3115,6 @@ export const CaixaView: React.FC = () => {
       });
     }
 
-    // 4. Sugerir campanha promocional em horários de baixa ocupação
     if (completedAptsCount >= 5) {
       const hourCounts: Record<number, number> = {};
       completedApts.forEach(a => {
@@ -2386,7 +3140,6 @@ export const CaixaView: React.FC = () => {
       }
     }
 
-    // 5. Indicar atenção para profissionais abaixo da média do tenant (apenas Admin/Dono)
     if (isAdmin && staffMetrics.length > 1 && avgGross > 0) {
       staffMetrics.forEach(m => {
         if (m.gross < avgGross * 0.5 && m.completed > 0) {
@@ -2404,7 +3157,6 @@ export const CaixaView: React.FC = () => {
       });
     }
 
-    // 6. Apontar dias/períodos que merecem revisão operacional
     if (periodAppointments.length >= 5) {
       const dayStats: Record<number, { completed: number; noShow: number; total: number }> = {};
       periodAppointments.forEach(a => {
@@ -2444,7 +3196,6 @@ export const CaixaView: React.FC = () => {
       }
     }
 
-    // 7. Sugerir fechamento de caixa/agenda quando houver atividade pendente
     if (pendingAptsCount > 0) {
       recsList.push({
         id: 'rec-close-register-pending',
@@ -2483,325 +3234,388 @@ export const CaixaView: React.FC = () => {
     }
 
     return (
-      <div className="flex flex-col gap-6 animate-in fade-in slide-in-from-bottom-4 duration-300">
-        {/* Bloco 1: KPIs Bento Grid */}
-        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-          <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-            <span className="text-[10px] font-bold text-title uppercase tracking-widest">Agendamentos Totais</span>
+      <div className="flex flex-col gap-3.5">
+        {/* Bloco 1: KPIs Bento Grid Compacto */}
+        <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
+          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+            <span className="text-[10px] font-bold text-title uppercase tracking-wider whitespace-nowrap truncate">Agendamentos Totais</span>
             <div>
-              <h4 className="text-2xl font-black text-white mt-1">{totalAptsCount}</h4>
-              <p className="text-[9px] text-title/60 mt-0.5">
+              <h4 className="text-xl font-black text-white mt-0.5 leading-tight">{totalAptsCount}</h4>
+              <p className="text-[9px] text-title/60 mt-0.5 truncate">
                 {completedAptsCount} concluídos · {noShowAptsCount} faltas
               </p>
             </div>
           </div>
 
-          <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-            <span className="text-[10px] font-bold text-title uppercase tracking-widest text-[#34D399]">Faturamento Bruto</span>
+          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#34D399]">Faturamento Bruto</span>
             <div>
-              <h4 className="text-2xl font-black text-[#34D399] mt-1">{formatCurrency(totalGrossRevenue)}</h4>
-              <p className="text-[9px] text-[#A7F3D0] mt-0.5">Apenas agendamentos</p>
+              <h4 className="text-xl font-black text-[#34D399] mt-0.5 leading-tight">{formatCurrency(totalGrossRevenue)}</h4>
+              <p className="text-[9px] text-[#A7F3D0] mt-0.5 truncate">Apenas agendamentos</p>
             </div>
           </div>
 
-          <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-            <span className="text-[10px] font-bold text-title uppercase tracking-widest text-[#F43F5E]">Comissões Estimadas</span>
+          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#F43F5E]">Comissões Estimadas</span>
             <div>
-              <h4 className="text-2xl font-black text-[#F43F5E] mt-1">{formatCurrency(totalCommissionsEarned)}</h4>
-              <p className="text-[9px] text-[#FDA4AF] mt-0.5">Devido à equipe</p>
+              <h4 className="text-xl font-black text-[#F43F5E] mt-0.5 leading-tight">{formatCurrency(totalCommissionsEarned)}</h4>
+              <p className="text-[9px] text-[#FDA4AF] mt-0.5 truncate">Devido à equipe</p>
             </div>
           </div>
 
-          <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-            <span className="text-[10px] font-bold text-title uppercase tracking-widest text-[#818CF8]">Líquido Salão</span>
+          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#818CF8]">Líquido Salão</span>
             <div>
-              <h4 className="text-2xl font-black text-[#818CF8] mt-1">{formatCurrency(totalNetSalon)}</h4>
-              <p className="text-[9px] text-[#C7D2FE] mt-0.5">Retido no estabelecimento</p>
+              <h4 className="text-xl font-black text-[#818CF8] mt-0.5 leading-tight">{formatCurrency(totalNetSalon)}</h4>
+              <p className="text-[9px] text-[#C7D2FE] mt-0.5 truncate">Retido no estabelecimento</p>
             </div>
           </div>
 
-          <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-            <span className="text-[10px] font-bold text-title uppercase tracking-widest text-amber-400">Ticket Médio</span>
+          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-amber-400">Ticket Médio</span>
             <div>
-              <h4 className="text-2xl font-black text-amber-400 mt-1">{formatCurrency(overallAvgTicket)}</h4>
-              <p className="text-[9px] text-amber-200 mt-0.5">Valor médio por corte</p>
+              <h4 className="text-xl font-black text-amber-400 mt-0.5 leading-tight">{formatCurrency(overallAvgTicket)}</h4>
+              <p className="text-[9px] text-amber-200 mt-0.5 truncate">Valor médio por corte</p>
             </div>
           </div>
 
-          <div className="bg-surface rounded-3xl p-4 border border-white/5 flex flex-col justify-between min-h-[100px]">
-            <span className="text-[10px] font-bold text-title uppercase tracking-widest">Aproveitamento</span>
+          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+            <span className="text-[10px] font-bold text-title uppercase tracking-wider whitespace-nowrap truncate">Aproveitamento</span>
             <div>
-              <h4 className="text-2xl font-black text-white mt-1">
+              <h4 className="text-xl font-black text-white mt-0.5 leading-tight">
                 {totalAptsCount > 0 ? `${Math.round(((completedAptsCount) / (completedAptsCount + noShowAptsCount || 1)) * 100)}%` : '100%'}
               </h4>
-              <p className="text-[9px] text-title/60 mt-0.5">Taxa de presença</p>
+              <p className="text-[9px] text-title/60 mt-0.5 truncate">Taxa de presença</p>
             </div>
           </div>
         </div>
 
-        {/* Central de Sinais e Alertas Operacionais */}
-        <div className="bg-surface rounded-3xl p-5 border border-white/5">
-          <div className="flex items-center gap-2 mb-4">
-            <Lightbulb size={18} className="text-amber-400" />
-            <div>
-              <h4 className="text-xs font-bold text-white uppercase tracking-wider">Sinais e Alertas Operacionais</h4>
-              <p className="text-[9px] text-title font-semibold uppercase tracking-widest mt-0.5">Diagnóstico em tempo real</p>
-            </div>
+        {/* Toast de Ação Executada */}
+        {recSuccessToast && (
+          <div className="bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 py-2.5 px-3.5 rounded-xl text-[11px] font-bold flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+            <span>{recSuccessToast}</span>
           </div>
-          
-          {alerts.length === 0 ? (
-            <div className="flex items-center gap-3 p-4 bg-background/30 rounded-2xl border border-white/5">
-              <div className="w-8 h-8 rounded-full bg-emerald-500/10 text-emerald-400 flex items-center justify-center shrink-0">
-                <Smile size={16} />
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-black text-white">Sua operação está saudável!</p>
-                <p className="text-[10px] text-title mt-0.5">Nenhum sinal crítico ou ponto de atenção foi detectado para este período.</p>
-              </div>
+        )}
+
+        {/* Sinais, Alertas e Recomendações Compactos */}
+        {alerts.length === 0 && filteredRecommendations.length === 0 ? (
+          <div className="py-2.5 px-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-xs font-black shrink-0">
+                ✓
+              </span>
+              <span className="text-xs font-bold text-emerald-300 whitespace-nowrap">
+                Operação saudável • Sem alertas ativos
+              </span>
             </div>
-          ) : (
-            <div className="flex flex-col gap-3">
-              {alerts.map(alert => {
-                const isCritical = alert.type === 'critical';
-                const isWarning = alert.type === 'warning';
-                const isInfo = alert.type === 'info';
-                
-                const iconColor = isCritical ? 'text-rose-400' : isWarning ? 'text-amber-400' : 'text-indigo-400';
-                const bgColor = isCritical ? 'bg-rose-500/10 border-rose-500/10' : isWarning ? 'bg-amber-500/10 border-amber-500/10' : 'bg-indigo-500/10 border-indigo-500/10';
-                
-                return (
-                  <div key={alert.id} className={`flex flex-col gap-2 p-4 rounded-2xl border ${bgColor} transition-all`}>
-                    <div className="flex items-start gap-3">
-                      <div className={`w-8 h-8 rounded-full ${isCritical ? 'bg-rose-500/10' : isWarning ? 'bg-amber-500/10' : 'bg-indigo-500/10'} flex items-center justify-center shrink-0 ${iconColor}`}>
-                        {isCritical ? <AlertTriangle size={16} /> : isWarning ? <AlertTriangle size={16} /> : <Lightbulb size={16} />}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-black text-white flex items-center gap-1.5">
-                          {alert.title}
-                          {isCritical && <span className="text-[8px] bg-rose-500 text-white font-bold px-1.5 py-0.5 rounded uppercase tracking-widest">Crítico</span>}
-                          {isWarning && <span className="text-[8px] bg-amber-500 text-black font-bold px-1.5 py-0.5 rounded uppercase tracking-widest">Atenção</span>}
-                          {isInfo && <span className="text-[8px] bg-indigo-500 text-white font-bold px-1.5 py-0.5 rounded uppercase tracking-widest">Insight</span>}
-                        </p>
-                        <p className="text-[10px] text-title/90 mt-1 leading-relaxed font-medium">
-                          {alert.description}
-                        </p>
-                        <div className="mt-2 pt-2 border-t border-white/5">
-                          <p className="text-[10px] text-white/95 leading-relaxed">
-                            <strong className="font-extrabold text-[#A5B4FC]">Ação Recomendada:</strong> {alert.recommendation}
-                          </p>
+            <Check size={14} className="text-emerald-400 shrink-0" />
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {alerts.length > 0 && (
+              <div className="bg-surface rounded-2xl p-4 border border-white/5">
+                <div className="flex items-center gap-2 mb-3">
+                  <Lightbulb size={16} className="text-amber-400" />
+                  <h4 className="text-xs font-bold text-white uppercase tracking-wider">Sinais e Alertas Operacionais</h4>
+                </div>
+                <div className="flex flex-col gap-2.5">
+                  {alerts.map(alert => {
+                    const isCritical = alert.type === 'critical';
+                    const isWarning = alert.type === 'warning';
+                    const isInfo = alert.type === 'info';
+                    const iconColor = isCritical ? 'text-rose-400' : isWarning ? 'text-amber-400' : 'text-indigo-400';
+                    const bgColor = isCritical ? 'bg-rose-500/10 border-rose-500/15' : isWarning ? 'bg-amber-500/10 border-amber-500/15' : 'bg-indigo-500/10 border-indigo-500/15';
+
+                    return (
+                      <div key={alert.id} className={`flex flex-col gap-1.5 p-3 rounded-xl border ${bgColor}`}>
+                        <div className="flex items-start gap-2.5">
+                          <div className={`w-7 h-7 rounded-full ${isCritical ? 'bg-rose-500/15' : isWarning ? 'bg-amber-500/15' : 'bg-indigo-500/15'} flex items-center justify-center shrink-0 ${iconColor}`}>
+                            {isCritical || isWarning ? <AlertTriangle size={14} /> : <Lightbulb size={14} />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-black text-white flex items-center gap-1.5 flex-wrap">
+                              <span>{alert.title}</span>
+                              {isCritical && <span className="text-[8px] bg-rose-500 text-white font-bold px-1.5 py-0.5 rounded uppercase tracking-widest">Crítico</span>}
+                              {isWarning && <span className="text-[8px] bg-amber-500 text-black font-bold px-1.5 py-0.5 rounded uppercase tracking-widest">Atenção</span>}
+                              {isInfo && <span className="text-[8px] bg-indigo-500 text-white font-bold px-1.5 py-0.5 rounded uppercase tracking-widest">Insight</span>}
+                            </p>
+                            <p className="text-[10px] text-title/90 mt-0.5 leading-relaxed font-medium">
+                              {alert.description}
+                            </p>
+                            <p className="text-[10px] text-white/95 leading-relaxed mt-1.5 pt-1.5 border-t border-white/5">
+                              <strong className="font-extrabold text-[#A5B4FC]">Recomendação:</strong> {alert.recommendation}
+                            </p>
+                          </div>
                         </div>
                       </div>
-                    </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {filteredRecommendations.length > 0 && (
+              <div className="bg-surface rounded-2xl p-4 border border-white/5 flex flex-col gap-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Activity size={16} className="text-[#818CF8]" />
+                    <h4 className="text-xs font-bold text-white uppercase tracking-wider">Ações Recomendadas</h4>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                  <span className="text-[9px] bg-[#818CF8]/15 text-[#818CF8] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider">
+                    {filteredRecommendations.length} {filteredRecommendations.length === 1 ? 'Pendente' : 'Pendentes'}
+                  </span>
+                </div>
 
-        {/* Recomendações Operacionais Acionáveis */}
-        <div className="bg-surface rounded-3xl p-5 border border-white/5 flex flex-col gap-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Activity size={18} className="text-[#818CF8]" />
-              <div>
-                <h4 className="text-xs font-bold text-white uppercase tracking-wider">Ações e Recomendações Operacionais</h4>
-                <p className="text-[9px] text-title font-semibold uppercase tracking-widest mt-0.5">Sugestões práticas para o gestor</p>
+                <div className="flex flex-col gap-2.5">
+                  {filteredRecommendations.map(rec => {
+                    const isHigh = rec.priority === 'high';
+                    const isMedium = rec.priority === 'medium';
+                    const priorityBadgeColor = isHigh 
+                      ? 'bg-rose-500/10 text-rose-400 border-rose-500/20' 
+                      : isMedium 
+                        ? 'bg-amber-500/10 text-amber-400 border-amber-500/20' 
+                        : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20';
+
+                    return (
+                      <div key={rec.id} className="bg-background/40 p-3.5 rounded-xl border border-white/5 flex flex-col gap-2">
+                        <div className="flex justify-between items-start gap-2">
+                          <div className="min-w-0">
+                            <span className="text-[9px] font-bold text-[#818CF8] uppercase tracking-wider block">
+                              {rec.category}
+                            </span>
+                            <h5 className="text-xs font-black text-white leading-tight mt-0.5">
+                              {rec.title}
+                            </h5>
+                          </div>
+                          <span className={`text-[8px] font-extrabold px-2 py-0.5 rounded border uppercase tracking-widest shrink-0 ${priorityBadgeColor}`}>
+                            {rec.priority === 'high' ? 'Alta' : rec.priority === 'medium' ? 'Média' : 'Baixa'}
+                          </span>
+                        </div>
+
+                        <p className="text-[10px] text-title/90 leading-relaxed font-medium">
+                          {rec.description}
+                        </p>
+
+                        <button
+                          type="button"
+                          onClick={() => setSelectedRecAction(rec)}
+                          className="w-full mt-0.5 flex items-center justify-center gap-1.5 py-2 bg-secondary hover:bg-secondary/90 text-white text-[10px] font-black uppercase tracking-widest rounded-xl transition-all shadow-md cursor-pointer border-none"
+                        >
+                          {rec.actionLabel}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-            <span className="text-[9px] bg-[#818CF8]/10 text-[#818CF8] font-bold px-2 py-1 rounded-full uppercase tracking-wider">
-              {filteredRecommendations.length} Disponíveis
-            </span>
+            )}
           </div>
+        )}
 
-          {recSuccessToast && (
-            <div className="bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 p-3 rounded-2xl text-[10px] font-bold flex items-center gap-2 animate-in fade-in duration-200">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-              <span>{recSuccessToast}</span>
-            </div>
-          )}
-
-          {filteredRecommendations.length === 0 ? (
-            <div className="flex items-center gap-3 p-4 bg-background/30 rounded-2xl border border-white/5">
-              <div className="w-8 h-8 rounded-full bg-emerald-500/10 text-emerald-400 flex items-center justify-center shrink-0">
-                <Smile size={16} />
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-black text-white">Todas as recomendações resolvidas!</p>
-                <p className="text-[10px] text-title mt-0.5">Sua operação não possui pontos pendentes ou gargalos críticos pendentes neste período.</p>
+        {/* Bloco 2: Barras Horizontais Comparativas (Faturamento vs Comissão por Profissional) */}
+        {totalGrossRevenue > 0 && (
+          <div className="bg-surface rounded-2xl p-4 border border-white/5">
+            <div className="flex items-center justify-between mb-3">
+              <h4 className="text-xs font-bold text-white uppercase tracking-wider">Faturamento vs Comissão por Profissional</h4>
+              <div className="flex items-center gap-3 text-[10px] font-bold shrink-0">
+                <span className="flex items-center gap-1 text-emerald-400">
+                  <span className="w-2 h-2 rounded-full bg-[#34D399]" /> Bruto
+                </span>
+                <span className="flex items-center gap-1 text-rose-400">
+                  <span className="w-2 h-2 rounded-full bg-[#F43F5E]" /> Comissão
+                </span>
               </div>
             </div>
-          ) : (
-            <div className="flex flex-col gap-3">
-              {filteredRecommendations.map(rec => {
-                const isHigh = rec.priority === 'high';
-                const isMedium = rec.priority === 'medium';
-                
-                const priorityBadgeColor = isHigh 
-                  ? 'bg-rose-500/10 text-rose-400 border-rose-500/20' 
-                  : isMedium 
-                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/20' 
-                    : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20';
+
+            <div className="space-y-3.5">
+              {staffMetrics.map(item => {
+                const grossPct = item.gross > 0 ? Math.max((item.gross / maxStaffGross) * 100, 6) : 0;
+                const commPct = item.commission > 0 ? Math.max((item.commission / maxStaffGross) * 100, 6) : 0;
 
                 return (
-                  <div key={rec.id} className="bg-background/40 p-4 rounded-2xl border border-white/5 flex flex-col gap-3 hover:border-white/10 transition-all">
-                    <div className="flex justify-between items-start gap-2">
-                      <div className="flex flex-col gap-1 min-w-0">
-                        <span className="text-[9px] font-bold text-[#818CF8] uppercase tracking-wider">
-                          {rec.category}
+                  <div key={item.staff.id} className="bg-background/35 rounded-xl p-3 border border-white/5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-6 h-6 rounded-full bg-surface overflow-hidden flex items-center justify-center text-secondary border border-secondary/60 shrink-0">
+                          {item.staff.photo ? (
+                            <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
+                          ) : (
+                            <span className="text-[10px] font-black uppercase">{getInitials(item.staff.name)}</span>
+                          )}
+                        </div>
+                        <span className="text-xs font-black text-white truncate">{item.staff.name}</span>
+                        <span className="px-1.5 py-0.5 rounded-md bg-[#8B7CFF]/15 text-[#A599FF] text-[9px] font-extrabold shrink-0">
+                          {item.staff.commissionRate || 0}% com.
                         </span>
-                        <h5 className="text-xs font-black text-white leading-tight">
-                          {rec.title}
-                        </h5>
                       </div>
-                      <span className={`text-[8px] font-extrabold px-2 py-0.5 rounded border uppercase tracking-widest shrink-0 ${priorityBadgeColor}`}>
-                        {rec.priority === 'high' ? 'Alta' : rec.priority === 'medium' ? 'Média' : 'Baixa'}
+                      <span className="text-[10px] font-bold text-slate-400 shrink-0">
+                        {item.completed} {item.completed === 1 ? 'atend.' : 'atend.'}
                       </span>
                     </div>
 
-                    <p className="text-[10px] text-title/90 leading-relaxed font-medium">
-                      {rec.description}
-                    </p>
+                    {/* Barra Faturamento Bruto */}
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-semibold text-slate-400 w-16 shrink-0">Bruto</span>
+                        <div className="flex-1 bg-primary/50 rounded-full h-2.5 overflow-hidden">
+                          <div
+                            className="h-2.5 rounded-full bg-[#34D399] transition-all"
+                            style={{ width: `${grossPct}%` }}
+                          />
+                        </div>
+                        <span className="text-xs font-black text-[#34D399] w-20 text-right shrink-0">
+                          {formatCurrency(item.gross)}
+                        </span>
+                      </div>
 
-                    <button
-                      onClick={() => setSelectedRecAction(rec)}
-                      className="w-full mt-1 flex items-center justify-center gap-1.5 py-2.5 bg-secondary hover:bg-secondary/90 text-white text-[10px] font-black uppercase tracking-widest rounded-xl transition-all shadow-md cursor-pointer border-none"
-                    >
-                      {rec.actionLabel}
-                    </button>
+                      {/* Barra Comissão */}
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-semibold text-slate-400 w-16 shrink-0">Comissão</span>
+                        <div className="flex-1 bg-primary/50 rounded-full h-2.5 overflow-hidden">
+                          <div
+                            className="h-2.5 rounded-full bg-[#F43F5E] transition-all"
+                            style={{ width: `${commPct}%` }}
+                          />
+                        </div>
+                        <span className="text-xs font-black text-[#F43F5E] w-20 text-right shrink-0">
+                          {formatCurrency(item.commission)}
+                        </span>
+                      </div>
+                    </div>
                   </div>
                 );
               })}
-            </div>
-          )}
-        </div>
-
-        {/* Bloco 2: Gráfico de Comparação do Staff */}
-        {totalGrossRevenue > 0 && (
-          <div className="bg-surface rounded-3xl p-5 border border-white/5">
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider mb-4">Faturamento vs Comissão por Profissional</h4>
-            <ResponsiveContainer width="100%" height={220}>
-              <BarChart data={chartData} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
-                <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#8A98A8' }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fontSize: 10, fill: '#8A98A8' }} axisLine={false} tickLine={false} />
-                <Tooltip 
-                  contentStyle={{ borderRadius: 12, border: 'none', backgroundColor: '#1E1B4B', fontSize: 11, color: '#fff' }}
-                  formatter={(value: number) => [formatCurrency(value), '']}
-                />
-                <Bar dataKey="Faturamento" fill="#34D399" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="Comissão" fill="#F43F5E" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-            <div className="flex gap-4 justify-center mt-3 text-[10px] font-bold">
-              <div className="flex items-center gap-1.5 text-emerald-400">
-                <span className="w-2.5 h-2.5 rounded bg-[#34D399]" /> Faturamento Bruto
-              </div>
-              <div className="flex items-center gap-1.5 text-red-400">
-                <span className="w-2.5 h-2.5 rounded bg-[#F43F5E]" /> Comissão Staff
-              </div>
             </div>
           </div>
         )}
 
-        {/* Bloco 3: Destaques / Rankings */}
+        {/* Bloco 3: Destaques do Período em Grid Horizontal Compacto (grid-cols-3 gap-2) */}
         {completedAptsCount > 0 && (
-          <div className="bg-surface rounded-3xl p-5 border border-white/5 flex flex-col gap-4">
+          <div className="bg-surface rounded-2xl p-3.5 border border-white/5 flex flex-col gap-2.5">
             <h4 className="text-xs font-bold text-white uppercase tracking-wider">Destaques do Período</h4>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-3 gap-2">
               {topFaturamento && topFaturamento.gross > 0 && (
-                <div className="bg-background/40 p-4 rounded-2xl border border-white/5 flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-full bg-emerald-500/10 text-emerald-400 flex items-center justify-center shrink-0">
-                    <TrendingUp size={20} />
+                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
+                  <div>
+                    <div className="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center mb-1.5">
+                      <TrendingUp size={13} />
+                    </div>
+                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
+                      Faturam.
+                    </span>
                   </div>
-                  <div className="min-w-0">
-                    <span className="text-[9px] text-title uppercase font-black tracking-widest block">Maior Faturamento</span>
-                    <p className="text-xs font-black text-white truncate mt-0.5">{topFaturamento.staff.name}</p>
-                    <p className="text-[10px] text-emerald-400 font-bold mt-0.5">{formatCurrency(topFaturamento.gross)} gerados</p>
-                  </div>
+                  <p className="text-xs font-black text-white truncate mt-1.5">
+                    {formatShortName(topFaturamento.staff.name)}
+                  </p>
+                  <p className="text-[11px] text-emerald-400 font-black mt-0.5 whitespace-nowrap">
+                    {formatCurrency(topFaturamento.gross)}
+                  </p>
                 </div>
               )}
 
               {topProdutividade && topProdutividade.completed > 0 && (
-                <div className="bg-background/40 p-4 rounded-2xl border border-white/5 flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-full bg-indigo-500/10 text-indigo-400 flex items-center justify-center shrink-0">
-                    <Smile size={20} />
+                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
+                  <div>
+                    <div className="w-6 h-6 rounded-lg bg-indigo-500/15 text-indigo-400 flex items-center justify-center mb-1.5">
+                      <Smile size={13} />
+                    </div>
+                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
+                      PRESENÇA
+                    </span>
                   </div>
-                  <div className="min-w-0">
-                    <span className="text-[9px] text-title uppercase font-black tracking-widest block">Melhor Presença</span>
-                    <p className="text-xs font-black text-white truncate mt-0.5">{topProdutividade.staff.name}</p>
-                    <p className="text-[10px] text-indigo-400 font-bold mt-0.5">{Math.round(topProdutividade.utilizationRate)}% aproveitamento</p>
-                  </div>
+                  <p className="text-xs font-black text-white truncate mt-1.5">
+                    {formatShortName(topProdutividade.staff.name)}
+                  </p>
+                  <p className="text-[11px] text-indigo-400 font-black mt-0.5 whitespace-nowrap">
+                    {Math.round(topProdutividade.utilizationRate)}% ({topProdutividade.completed} atend.)
+                  </p>
                 </div>
               )}
 
               {topTicket && topTicket.avgTicket > 0 && (
-                <div className="bg-background/40 p-4 rounded-2xl border border-white/5 flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-full bg-amber-500/10 text-amber-400 flex items-center justify-center shrink-0">
-                    <CircleDollarSign size={20} />
+                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
+                  <div>
+                    <div className="w-6 h-6 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center mb-1.5">
+                      <CircleDollarSign size={13} />
+                    </div>
+                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
+                      TICKET MÉDIO
+                    </span>
                   </div>
-                  <div className="min-w-0">
-                    <span className="text-[9px] text-title uppercase font-black tracking-widest block">Maior Ticket Médio</span>
-                    <p className="text-xs font-black text-white truncate mt-0.5">{topTicket.staff.name}</p>
-                    <p className="text-[10px] text-amber-400 font-bold mt-0.5">{formatCurrency(topTicket.avgTicket)} / serviço</p>
-                  </div>
+                  <p className="text-xs font-black text-white truncate mt-1.5">
+                    {formatShortName(topTicket.staff.name)}
+                  </p>
+                  <p className="text-[11px] text-amber-400 font-black mt-0.5 whitespace-nowrap">
+                    {formatCurrency(topTicket.avgTicket)}
+                  </p>
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {/* Bloco 4: Tabela Comparativa de Produtividade por Staff */}
-        <div className="bg-surface rounded-3xl p-5 border border-white/5">
-          <div className="flex items-center justify-between mb-4">
+        {/* Bloco 4: Tabela/Lista Comparativa Slim de Produtividade por Profissional */}
+        <div className="bg-surface rounded-2xl p-4 border border-white/5">
+          <div className="flex items-center justify-between mb-2.5">
             <h4 className="text-xs font-bold text-white uppercase tracking-wider">Produtividade por Profissional</h4>
-            <span className="text-[9px] text-title uppercase font-bold tracking-widest">({activeStaff.length} ativos)</span>
+            <span className="text-[9px] text-title uppercase font-bold tracking-widest">
+              {activeStaff.length} {activeStaff.length === 1 ? 'ativo' : 'ativos'}
+            </span>
           </div>
-          <div className="flex flex-col gap-3">
+
+          {/* Cabeçalho da Tabela Slim */}
+          <div className="grid grid-cols-12 gap-2 px-2 pb-2 border-b border-white/10 text-[9px] font-extrabold uppercase tracking-wider text-slate-400">
+            <div className="col-span-5">Profissional</div>
+            <div className="col-span-2 text-center">Atend.</div>
+            <div className="col-span-2 text-center">Presença</div>
+            <div className="col-span-3 text-right">Faturam.</div>
+          </div>
+
+          <div className="divide-y divide-white/5">
             {staffMetrics.map(item => (
-              <div key={item.staff.id} className="bg-background/40 rounded-2xl p-4 border border-white/5 flex flex-col gap-3">
-                {/* Header do Staff */}
-                <div className="flex items-center justify-between border-b border-white/5 pb-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-full bg-surface overflow-hidden flex items-center justify-center text-secondary border border-secondary shrink-0">
-                      {item.staff.photo ? (
-                        <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
-                      ) : (
-                        <span className="text-xs font-black uppercase">{getInitials(item.staff.name)}</span>
-                      )}
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-black text-white truncate">{item.staff.name}</p>
-                      <p className="text-[9px] text-title mt-0.5">Comissão: {item.staff.commissionRate}%</p>
-                    </div>
+              <div key={item.staff.id} className="grid grid-cols-12 gap-2 items-center py-2.5 px-2 hover:bg-white/[0.02] transition-colors">
+                {/* Avatar + Nome */}
+                <div className="col-span-5 flex items-center gap-2 min-w-0">
+                  <div className="w-7 h-7 rounded-full bg-surface overflow-hidden flex items-center justify-center text-secondary border border-secondary/70 shrink-0">
+                    {item.staff.photo ? (
+                      <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
+                    ) : (
+                      <span className="text-[10px] font-black uppercase">{getInitials(item.staff.name)}</span>
+                    )}
                   </div>
-                  <span className={`text-[9px] px-2 py-0.5 font-bold uppercase tracking-widest rounded-full ${
-                    item.utilizationRate >= 80 ? 'bg-emerald-500/10 text-emerald-400' :
-                    item.utilizationRate >= 50 ? 'bg-indigo-500/10 text-indigo-400' : 'bg-red-500/10 text-red-400'
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-white truncate">{formatShortName(item.staff.name)}</p>
+                    <p className="text-[9px] text-slate-400 truncate">
+                      {item.staff.commissionRate || 0}% com. · Líq. {formatCurrency(item.net)}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Atendimentos */}
+                <div className="col-span-2 text-center">
+                  <span className="text-xs font-black text-white">{item.completed}</span>
+                  <span className="text-[10px] text-slate-500">/{item.total}</span>
+                </div>
+
+                {/* % Presença */}
+                <div className="col-span-2 flex justify-center">
+                  <span className={`text-[10px] px-1.5 py-0.5 font-extrabold rounded-md ${
+                    item.utilizationRate >= 80
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : item.utilizationRate >= 50
+                        ? 'bg-amber-500/15 text-amber-400'
+                        : 'bg-rose-500/15 text-rose-400'
                   }`}>
-                    {Math.round(item.utilizationRate)}% Presença
+                    {Math.round(item.utilizationRate)}%
                   </span>
                 </div>
 
-                {/* Grid de Informações */}
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-center">
-                  <div>
-                    <span className="text-[8px] text-title uppercase font-bold tracking-widest">Atendimentos</span>
-                    <p className="text-sm font-black text-white mt-1">
-                      {item.completed} <span className="text-xs font-medium text-title/50">/ {item.total}</span>
-                    </p>
-                  </div>
-                  <div>
-                    <span className="text-[8px] text-title uppercase font-bold tracking-widest">No-Shows</span>
-                    <p className="text-sm font-black text-red-400 mt-1">{item.noShows}</p>
-                  </div>
-                  <div>
-                    <span className="text-[8px] text-title uppercase font-bold tracking-widest">Faturamento Bruto</span>
-                    <p className="text-sm font-black text-emerald-400 mt-1">{formatCurrency(item.gross)}</p>
-                  </div>
-                  <div>
-                    <span className="text-[8px] text-title uppercase font-bold tracking-widest">Líquido Salão</span>
-                    <p className="text-sm font-black text-indigo-400 mt-1">{formatCurrency(item.net)}</p>
-                  </div>
+                {/* Faturamento */}
+                <div className="col-span-3 text-right">
+                  <p className="text-xs font-black text-emerald-400 whitespace-nowrap">
+                    {formatCurrency(item.gross)}
+                  </p>
                 </div>
               </div>
             ))}
@@ -2810,8 +3624,7 @@ export const CaixaView: React.FC = () => {
 
         {/* Disclaimer Operacional */}
         <p className="text-[9px] text-title/40 text-center leading-relaxed">
-          Os relatórios acima são atualizados em tempo real conforme as alterações de status dos agendamentos no painel.<br />
-          Os agendamentos cancelados (excluídos do banco para liberação de agenda) não entram no faturamento ou nas métricas históricas.
+          Relatórios atualizados em tempo real conforme os agendamentos no painel.
         </p>
       </div>
     );
@@ -2819,12 +3632,19 @@ export const CaixaView: React.FC = () => {
 
   const renderRelatorios = () => {
     return (
-      <div className="space-y-4 pb-6 animate-in fade-in slide-in-from-bottom-4 duration-300">
+      <div className="space-y-3.5 pb-6">
         {/* Conteúdo da sub-aba ativa */}
-        {isAdmin && relatoriosSubTab === 'diagnostico' && renderDiagnosticoRelatorios()}
-        {relatoriosSubTab === 'clientes' && renderClientes()}
-        {relatoriosSubTab === 'servicos' && renderServicos()}
-        {relatoriosSubTab === 'agenda' && renderAgenda()}
+        <motion.div
+          key={relatoriosSubTab}
+          initial={{ opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+        >
+          {isAdmin && relatoriosSubTab === 'diagnostico' && renderDiagnosticoRelatorios()}
+          {relatoriosSubTab === 'clientes' && renderClientes()}
+          {relatoriosSubTab === 'servicos' && renderServicos()}
+          {relatoriosSubTab === 'agenda' && renderAgenda()}
+        </motion.div>
       </div>
     );
   };
@@ -2849,87 +3669,108 @@ export const CaixaView: React.FC = () => {
   };
 
   return (
-    <div className="w-full min-h-full flex-1 flex flex-col bg-[#1E1B4B]">
-      {/* Scope, Period & Navigation Top Header (Unificado e Sticky) */}
-      <div className="px-4 pt-3 pb-2.5 sticky top-0 bg-[#1E1B4B] z-40 border-b border-white/10 space-y-2 shadow-lg">
+    <div ref={financeScrollRef} className="w-full flex-1 flex flex-col bg-[#1E1B4B]">
+      {/* Scope, Period & Navigation Top Header (Unificado, Enxuto e Sticky) */}
+      <div className="px-4 pt-1.5 pb-2 sticky top-0 bg-[#1E1B4B] z-40 border-b border-white/10 space-y-1.5 shadow-lg">
         
-        {/* LINHA 1: SELETOR DE ESCOPO (QUEM - Categoria) */}
+        {/* LINHA 1: SELETOR DE ESCOPO (Simétrico igual à Agenda com pílula deslizante suave) */}
         {isAdmin && hasMultipleStaff && (
-          <div>
-            <div className={`grid grid-cols-2 bg-surface rounded-2xl p-1 gap-1 border transition-all duration-200 ${
-              financeScope === 'staff'
-                ? 'border-[#8B7CFF]/30 shadow-[0_0_12px_rgba(139,124,255,0.12)]'
-                : 'border-white/10 shadow-inner'
-            }`}>
-              <button
-                type="button"
-                onClick={() => {
-                  setFinanceScope('shop');
-                  setSelectedStaffForCommission(null);
-                }}
-                className={`py-2 px-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer border-none ${
-                  financeScope === 'shop'
-                    ? 'bg-secondary text-white shadow-md'
-                    : 'bg-transparent text-title hover:text-white'
-                }`}
-              >
-                <Building2 size={15} className="shrink-0" />
-                <span className="truncate">Barbearia Inteira</span>
-              </button>
+          <div className="relative grid grid-cols-2 p-1 h-9 bg-[#161F33] border border-white/10 rounded-full w-full items-center overflow-hidden">
+            {/* Indicador deslizante suave */}
+            <motion.div
+              initial={false}
+              animate={{
+                x: financeScope === 'staff' ? '100%' : '0%',
+              }}
+              transition={{
+                type: 'spring',
+                stiffness: 400,
+                damping: 32,
+                mass: 0.8,
+              }}
+              className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-full pointer-events-none transition-colors duration-300 ${
+                financeScope === 'staff'
+                  ? 'bg-[#8B7CFF] shadow-md shadow-[#8B7CFF]/30'
+                  : 'bg-gradient-to-r from-amber-500 to-orange-500 shadow-md shadow-amber-500/20'
+              }`}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setFinanceScope('shop');
+                setSelectedStaffForCommission(null);
+              }}
+              className={`relative z-10 w-full h-7 rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 cursor-pointer border-none bg-transparent ${
+                financeScope === 'shop'
+                  ? 'text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Building2 size={14} className="shrink-0" />
+              <span className="text-[11px] font-bold tracking-wide uppercase whitespace-nowrap leading-none truncate">Barbearia Inteira</span>
+            </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setFinanceScope('staff');
-                  if (!selectedStaffScopeId && staff.length > 0) {
-                    const activeStaff = staff.filter(s => s.status === 'active');
-                    setSelectedStaffScopeId(activeStaff[0]?.id || staff[0].id);
-                  }
-                }}
-                className={`py-2 px-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer border-none ${
-                  financeScope === 'staff'
-                    ? 'bg-[#8B7CFF] text-white shadow-md'
-                    : 'bg-transparent text-title hover:text-white'
-                }`}
-              >
-                <User size={15} className="shrink-0" />
-                <span className="truncate">Por Profissional</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setFinanceScope('staff');
+                if (!selectedStaffScopeId && staff.length > 0) {
+                  const activeStaff = staff.filter(s => s.status === 'active');
+                  setSelectedStaffScopeId(activeStaff[0]?.id || staff[0].id);
+                }
+              }}
+              className={`relative z-10 w-full h-7 rounded-full flex items-center justify-center gap-1.5 transition-colors duration-200 cursor-pointer border-none bg-transparent ${
+                financeScope === 'staff'
+                  ? 'text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <User size={14} className="shrink-0" />
+              <span className="text-[11px] font-bold tracking-wide uppercase whitespace-nowrap leading-none truncate">Por Profissional</span>
+            </button>
           </div>
         )}
 
         {/* LINHA 2: SELETOR DE PROFISSIONAL (QUEM - Sujeito Específico) */}
-        {isAdmin && hasMultipleStaff && financeScope === 'staff' && (
-          <div className="w-full animate-in fade-in duration-200">
-            <div className="relative w-full">
-              <select
-                value={selectedStaffScopeId}
-                onChange={(e) => {
-                  setSelectedStaffScopeId(e.target.value);
-                  setSelectedStaffForCommission(null);
-                }}
-                className="w-full appearance-none bg-surface border border-[#8B7CFF]/50 rounded-2xl pl-9 pr-8 h-10 text-xs font-bold text-white focus:outline-none focus:border-[#8B7CFF] shadow-md cursor-pointer truncate"
-              >
-                {staff.filter(s => s.status === 'active').map(s => {
-                  const isSelf = s.userId === session?.user?.id;
-                  return (
-                    <option key={s.id} value={s.id} className="bg-[#1E1B4B] text-white">
-                      {s.name} {isSelf ? '(Você)' : ''}
-                    </option>
-                  );
-                })}
-              </select>
-              <User size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#8B7CFF] pointer-events-none" />
-              <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-title pointer-events-none" />
-            </div>
-          </div>
-        )}
+        <AnimatePresence initial={false}>
+          {isAdmin && hasMultipleStaff && financeScope === 'staff' && (
+            <motion.div
+              key="staff-scope-selector"
+              initial={{ opacity: 0, height: 0, x: 12 }}
+              animate={{ opacity: 1, height: 'auto', x: 0 }}
+              exit={{ opacity: 0, height: 0, x: -12 }}
+              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full overflow-hidden"
+            >
+              <div className="relative w-full">
+                <select
+                  value={selectedStaffScopeId}
+                  onChange={(e) => {
+                    setSelectedStaffScopeId(e.target.value);
+                    setSelectedStaffForCommission(null);
+                  }}
+                  className="w-full appearance-none bg-surface border border-[#8B7CFF]/50 rounded-xl pl-8 pr-8 h-9 text-xs font-bold text-white focus:outline-none focus:border-[#8B7CFF] shadow-md cursor-pointer truncate"
+                >
+                  {staff.filter(s => s.status === 'active').map(s => {
+                    const isSelf = s.userId === session?.user?.id;
+                    return (
+                      <option key={s.id} value={s.id} className="bg-[#1E1B4B] text-white">
+                        {s.name} {isSelf ? '(Você)' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+                <User size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#8B7CFF] pointer-events-none" />
+                <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-title pointer-events-none" />
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* LINHA 3: CONTROLES DE TEMPO E PERÍODO (QUANDO) */}
         <div className="flex items-center gap-2 w-full">
           {/* Select de período */}
-          <div className="relative shrink-0 w-28">
+          <div className="relative shrink-0 w-24">
             <select
               value={periodo}
               onChange={e => {
@@ -2947,31 +3788,31 @@ export const CaixaView: React.FC = () => {
                 }
                 setSelectedDate(new Date(d));
               }}
-              className="w-full appearance-none bg-surface border border-title/30 rounded-2xl pl-3 pr-7 h-10 text-[11px] font-black uppercase tracking-wider text-white shadow-md focus:outline-none cursor-pointer text-center"
+              className="w-full appearance-none bg-surface border border-title/30 rounded-xl pl-2.5 pr-6 h-9 text-xs font-bold uppercase tracking-wider text-white shadow-md focus:outline-none cursor-pointer text-center"
             >
               <option value="dia">Dia</option>
               <option value="semana">Semana</option>
               <option value="mes">Mês</option>
               <option value="ano">Ano</option>
             </select>
-            <ChevronDown size={13} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-title pointer-events-none" />
+            <ChevronDown size={13} className="absolute right-2 top-1/2 -translate-y-1/2 text-title pointer-events-none" />
           </div>
 
           {/* Navegador de data */}
-          <div className="flex-1 flex items-center justify-between bg-surface rounded-2xl px-2 h-10 shadow-md border border-title/30 min-w-0">
+          <div className="flex-1 flex items-center justify-between bg-surface rounded-xl px-2 h-9 shadow-md border border-title/30 min-w-0">
             <button 
               onClick={handlePrev} 
-              className="p-1.5 text-title hover:text-white hover:bg-white/5 rounded-xl transition-colors shrink-0 border-none bg-transparent cursor-pointer"
+              className="p-1 text-title hover:text-white hover:bg-white/5 rounded-lg transition-colors shrink-0 border-none bg-transparent cursor-pointer"
               aria-label="Período anterior"
             >
               <ChevronLeft size={16} />
             </button>
-            <span className="text-[11px] font-bold text-white uppercase truncate text-center px-1 tracking-tight">
+            <span className="text-xs font-bold text-white uppercase truncate text-center px-1 tracking-tight">
               {getPeriodLabel()}
             </span>
             <button 
               onClick={handleNext} 
-              className="p-1.5 text-title hover:text-white hover:bg-white/5 rounded-xl transition-colors shrink-0 border-none bg-transparent cursor-pointer"
+              className="p-1 text-title hover:text-white hover:bg-white/5 rounded-lg transition-colors shrink-0 border-none bg-transparent cursor-pointer"
               aria-label="Próximo período"
             >
               <ChevronRight size={16} />
@@ -2979,138 +3820,141 @@ export const CaixaView: React.FC = () => {
           </div>
         </div>
 
-        {/* LINHA 4: NAVEGAÇÃO PRINCIPAL DO FINANCEIRO (Abas Primárias - Nível 1) */}
-        <div className="pt-1">
-          <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} bg-surface rounded-2xl p-1 gap-1 border border-white/10 shadow-inner`}>
-            {(isAdmin
-              ? (['resumo', 'extrato', 'equipe', 'relatorios'] as const)
-              : (['resumo', 'extrato', 'relatorios'] as const)
-            ).map(t => {
-              const isTabActive = activeTab === t;
-              return (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => {
+        {/* LINHA 4: NAVEGAÇÃO PRINCIPAL DO FINANCEIRO (Abas Primárias - h-9) */}
+        <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} bg-surface rounded-xl p-1 h-9 gap-1 border border-white/10 shadow-inner items-center`}>
+          {(isAdmin
+            ? (['resumo', 'extrato', 'equipe', 'relatorios'] as const)
+            : (['resumo', 'extrato', 'relatorios'] as const)
+          ).map(t => {
+            const isTabActive = activeTab === t;
+            return (
+              <button
+                key={t}
+                type="button"
+                onClick={() => {
+                  if (activeTab === t && !selectedStaffForCommission) {
+                    resetFinanceScroll('smooth');
+                  } else {
+                    resetFinanceScroll('instant');
                     setActiveTab(t);
                     setSelectedStaffForCommission(null);
+                  }
+                }}
+                className={`h-7 px-1 rounded-lg text-[11px] font-bold uppercase tracking-tight transition-all duration-200 text-center cursor-pointer border-none flex items-center justify-center whitespace-nowrap ${
+                  isTabActive
+                    ? financeScope === 'staff'
+                      ? 'bg-[#8B7CFF] hover:bg-[#7C6CFF] text-white shadow-[0_2px_10px_rgba(139,124,255,0.35)]'
+                      : 'bg-secondary hover:bg-secondary/90 text-white shadow-[0_2px_10px_rgba(245,158,11,0.3)]'
+                    : 'bg-transparent text-title hover:text-white hover:bg-white/[0.04]'
+                }`}
+              >
+                {t === 'resumo' ? 'Resumo'
+                  : t === 'extrato' ? 'Extrato'
+                  : t === 'equipe' ? 'Equipe'
+                  : 'Relatórios'}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* LINHA 5: SUB-PÍLULAS DE RELATÓRIOS CONGELADAS (Quando Relatórios estiver ativo) */}
+        {activeTab === 'relatorios' && (
+          <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} w-full bg-surface/60 rounded-xl p-1 gap-1 border border-white/5 shadow-inner animate-in fade-in duration-150`}>
+            {(isAdmin
+              ? [
+                  { id: 'diagnostico', label: 'Geral', icon: Activity },
+                  { id: 'clientes', label: 'Clientes', icon: Users },
+                  { id: 'servicos', label: 'Serviços', icon: Scissors },
+                  { id: 'agenda', label: 'Ocupação', icon: Calendar },
+                ]
+              : [
+                  { id: 'servicos', label: 'Serviços', icon: Scissors },
+                  { id: 'clientes', label: 'Clientes', icon: Users },
+                  { id: 'agenda', label: 'Ocupação', icon: Calendar },
+                ]
+            ).map(sub => {
+              const Icon = sub.icon;
+              const isActive = relatoriosSubTab === sub.id;
+              return (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => {
+                    if (relatoriosSubTab === sub.id) {
+                      resetFinanceScroll('smooth');
+                    } else {
+                      resetFinanceScroll('instant');
+                      setRelatoriosSubTab(sub.id as any);
+                    }
                   }}
-                  className={`py-2 ${t === 'relatorios' ? 'pl-[1px] pr-1' : 'px-1'} rounded-xl font-black uppercase tracking-wider transition-all duration-200 text-center cursor-pointer border-none flex items-center justify-center ${
-                    isTabActive
+                  className={`w-full h-7 px-1 sm:px-2 rounded-lg text-[10px] sm:text-[11px] font-bold uppercase tracking-tight flex items-center justify-center gap-1 sm:gap-1.5 transition-all duration-150 cursor-pointer whitespace-nowrap border ${
+                    isActive
                       ? financeScope === 'staff'
-                        ? 'bg-[#8B7CFF] hover:bg-[#7C6CFF] text-white shadow-[0_2px_10px_rgba(139,124,255,0.35)]'
-                        : 'bg-secondary hover:bg-secondary/90 text-white shadow-[0_2px_10px_rgba(245,158,11,0.3)]'
-                      : 'bg-transparent text-title hover:text-white hover:bg-white/[0.04]'
+                        ? 'bg-[#8B7CFF]/20 border-[#8B7CFF]/50 text-[#C4BCFF] font-black shadow-[0_0_8px_rgba(139,124,255,0.2)]'
+                        : 'bg-secondary/15 border-secondary/40 text-secondary font-black shadow-[0_0_8px_rgba(245,158,11,0.15)]'
+                      : 'bg-transparent border-transparent text-title/70 hover:text-white hover:bg-white/[0.04]'
                   }`}
-                  style={t === 'relatorios' ? { paddingLeft: '1px' } : undefined}
                 >
-                  <span 
-                    className={
-                      t === 'relatorios' 
-                        ? 'text-[10px] leading-[15px]' 
-                        : t === 'equipe' 
-                        ? 'text-[10px]' 
-                        : 'text-[10px] sm:text-[11px]'
-                    }
-                    style={
-                      t === 'relatorios' 
-                        ? { fontSize: '10px', lineHeight: '15px' } 
-                        : t === 'equipe' 
-                        ? { fontSize: '10px' } 
-                        : undefined
-                    }
-                  >
-                    {t === 'resumo' ? 'Resumo'
-                      : t === 'extrato' ? 'Extrato'
-                      : t === 'equipe' ? 'Equipe'
-                      : 'Relatórios'}
-                  </span>
+                  <Icon 
+                    size={11} 
+                    className={`shrink-0 ${
+                      isActive 
+                        ? (financeScope === 'staff' ? 'text-[#C4BCFF]' : 'text-secondary')
+                        : 'text-title/60'
+                    }`} 
+                  />
+                  <span className="whitespace-nowrap select-none">{sub.label}</span>
                 </button>
               );
             })}
           </div>
-        </div>
-
-        {/* LINHA 5: SUBTABS DE RELATÓRIOS (Subseções - Nível 2) */}
-        {activeTab === 'relatorios' && (
-          <div className="pt-1 animate-in fade-in duration-200">
-            <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} w-full bg-surface/50 rounded-xl p-1 gap-1 border border-white/5 shadow-inner`}>
-              {(isAdmin
-                ? [
-                    { id: 'diagnostico', label: 'Geral', icon: Activity },
-                    { id: 'clientes', label: 'Clientes', icon: Users },
-                    { id: 'servicos', label: 'Serviços', icon: Scissors },
-                    { id: 'agenda', label: 'Ocupação', icon: Calendar },
-                  ]
-                : [
-                    { id: 'servicos', label: 'Serviços', icon: Scissors },
-                    { id: 'clientes', label: 'Clientes', icon: Users },
-                    { id: 'agenda', label: 'Ocupação', icon: Calendar },
-                  ]
-              ).map(sub => {
-                const Icon = sub.icon;
-                const isActive = relatoriosSubTab === sub.id;
-                return (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => setRelatoriosSubTab(sub.id as any)}
-                    className={`w-full py-1.5 px-0.5 sm:px-2 rounded-lg text-[9px] min-[370px]:text-[9.5px] min-[400px]:text-[10px] sm:text-[11px] font-bold uppercase tracking-tight flex items-center justify-center gap-1 sm:gap-1.5 transition-all duration-150 cursor-pointer whitespace-nowrap border ${
-                      isActive
-                        ? financeScope === 'staff'
-                          ? 'bg-[#8B7CFF]/20 border-[#8B7CFF]/50 text-[#C4BCFF] font-black shadow-[0_0_8px_rgba(139,124,255,0.2)]'
-                          : 'bg-secondary/15 border-secondary/40 text-secondary font-black shadow-[0_0_8px_rgba(245,158,11,0.15)]'
-                        : 'bg-transparent border-transparent text-title/70 hover:text-white hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <Icon 
-                      size={11} 
-                      className={`shrink-0 ${
-                        isActive 
-                          ? (financeScope === 'staff' ? 'text-[#C4BCFF]' : 'text-secondary')
-                          : 'text-title/60'
-                      }`} 
-                    />
-                    <span className="whitespace-nowrap select-none">{sub.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
         )}
 
-        {/* LINHA 6: CONFIRMAÇÃO LEVE DE CONTEXTO */}
-        {isAdmin && (
-          <div className="flex items-center justify-between px-1 pt-0.5 text-[10px]">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className={`w-2 h-2 rounded-full shrink-0 transition-colors ${financeScope === 'shop' ? 'bg-secondary' : 'bg-[#8B7CFF]'}`} />
-              <span className="text-title/80 font-medium truncate">
-                Visualizando:{' '}
-                <strong className="text-white font-bold">
-                  {financeScope === 'shop'
-                    ? 'Barbearia inteira'
-                    : selectedStaff ? formatShortName(selectedStaff.name) : 'Profissional'}
-                </strong>
-              </span>
+        {/* LINHA 5B: CABEÇALHO DO PROFISSIONAL CONGELADO (Quando Detalhamento de Equipe estiver ativo) */}
+        {isAdmin && activeTab === 'equipe' && selectedStaffForCommission && (
+          <div className="flex items-center justify-between gap-2 w-full bg-[#161F33] rounded-xl px-2.5 py-1.5 border border-white/10 shadow-sm animate-in fade-in duration-150">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  resetFinanceScroll('instant');
+                  setSelectedStaffForCommission(null);
+                  setConfirmingCommissionStaffId(null);
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-slate-200 hover:text-white text-[11px] font-bold transition-colors border border-white/10 cursor-pointer shrink-0"
+              >
+                <ChevronLeft size={14} />
+                <span>Voltar</span>
+              </button>
+
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-7 h-7 rounded-full bg-background overflow-hidden flex items-center justify-center text-secondary border border-secondary/60 shrink-0">
+                  {selectedStaffForCommission.photo ? (
+                    <img referrerPolicy="no-referrer" src={selectedStaffForCommission.photo} alt={selectedStaffForCommission.name} className="w-full h-full object-cover" />
+                  ) : (
+                    <span className="text-[10px] font-black uppercase">{getInitials(selectedStaffForCommission.name)}</span>
+                  )}
+                </div>
+                <span className="text-xs font-black text-white truncate">
+                  {selectedStaffForCommission.name}
+                </span>
+              </div>
             </div>
-            <span className={`text-[9px] font-bold uppercase tracking-wider shrink-0 px-2 py-0.5 rounded-md border transition-all ${
-              financeScope === 'shop'
-                ? 'text-title/60 border-transparent bg-transparent'
-                : 'text-[#8B7CFF] bg-[#8B7CFF]/15 border-[#8B7CFF]/30'
-            }`}>
-              {financeScope === 'shop' ? 'Consolidado' : 'Recorte Individual'}
+
+            <span className="px-2 py-0.5 rounded-full bg-[#8B7CFF]/15 border border-[#8B7CFF]/35 text-[#C4BCFF] text-[10px] font-extrabold whitespace-nowrap shrink-0">
+              {selectedStaffForCommission.commissionRate || 0}% Comissão
             </span>
           </div>
         )}
       </div>
 
-      {/* Content Container (SEM overflow-y-auto para evitar duplo scroll) */}
-      <div className="flex-1 px-4 w-full max-w-full overflow-x-hidden pt-3 pb-28 bg-[#1E1B4B]">
+      {/* Content Container (SEM overflow-y-auto e SEM overflow-x-hidden para evitar duplo scroll) */}
+      <div className="flex-1 px-4 w-full max-w-full pt-3 pb-28 bg-[#1E1B4B]">
         <motion.div
-          key={`${activeTab}-${activeTab === 'relatorios' ? relatoriosSubTab : ''}-${financeScope}-${financeScope === 'staff' ? selectedStaffScopeId : 'shop'}-${periodo}-${dateRange.start}`}
-          initial={{ opacity: 0, y: 6 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+          key={`${activeTab}-${financeScope}`}
+          initial={{ opacity: 0, x: financeScope === 'staff' ? 14 : -14, y: 4 }}
+          animate={{ opacity: 1, x: 0, y: 0 }}
+          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
         >
           {activeTab === 'resumo' && renderResumo()}
           {activeTab === 'extrato' && renderExtrato()}
@@ -3119,9 +3963,10 @@ export const CaixaView: React.FC = () => {
         </motion.div>
       </div>
 
-      {isAdmin && (activeTab === 'resumo' || activeTab === 'extrato') && (
-        <div className={`fixed right-4 z-30 flex flex-col-reverse items-end gap-3 ${
-          activeTab === 'resumo' ? 'bottom-[80px]' : 'bottom-[140px]'
+      {/* FAB renderizado fora de containers com transform para posicionamento fixed estável */}
+      {isAdmin && (activeTab === 'resumo' || activeTab === 'extrato') && typeof document !== 'undefined' && createPortal(
+        <div className={`fixed right-5 z-40 flex flex-col-reverse items-end gap-3 ${
+          activeTab === 'resumo' ? 'bottom-24' : 'bottom-[140px]'
         }`}>
           <AnimatePresence>
             {fabOpen && (
@@ -3160,7 +4005,8 @@ export const CaixaView: React.FC = () => {
             }`}>
             <Plus size={26}/>
           </motion.button>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Modal */}
