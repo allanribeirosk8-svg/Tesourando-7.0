@@ -94,6 +94,48 @@ export const AppProvider: React.FC<{
   const [currentStaff, setCurrentStaff] = useState<Staff | null>(null);
   const [userRole, setUserRole] = useState<'admin_owner' | 'staff' | 'client' | null>(null);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [realtimeNotificationToast, setRealtimeNotificationToast] = useState<AppNotification | null>(null);
+  const toastTimerRef = useRef<any>(null);
+
+  const staffRef = useRef<any[]>([]);
+  const currentStaffRef = useRef<Staff | null>(null);
+  const userRoleRef = useRef<'admin_owner' | 'staff' | 'client' | null>(null);
+  const activeStaffProfileIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    staffRef.current = staff;
+  }, [staff]);
+  useEffect(() => {
+    currentStaffRef.current = currentStaff;
+  }, [currentStaff]);
+  useEffect(() => {
+    userRoleRef.current = userRole;
+  }, [userRole]);
+  useEffect(() => {
+    activeStaffProfileIdRef.current = activeStaffProfileId;
+  }, [activeStaffProfileId]);
+
+  const dismissRealtimeNotificationToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setRealtimeNotificationToast(null);
+  }, []);
+
+  const triggerRealtimeToast = useCallback((notif: AppNotification) => {
+    try {
+      navigator.vibrate?.([120, 60, 120]);
+    } catch {}
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setRealtimeNotificationToast(notif);
+    toastTimerRef.current = setTimeout(() => {
+      setRealtimeNotificationToast(null);
+      toastTimerRef.current = null;
+    }, 4000);
+  }, []);
 
   const [barbershop, setBarbershop] = useState<Barbershop | null>(null);
   const [barbershopMembers, setBarbershopMembers] = useState<BarbershopMember[]>([]);
@@ -103,6 +145,7 @@ export const AppProvider: React.FC<{
   const [authContextResult, setAuthContextResult] = useState<AuthContextResult | null>(null);
   const [userContexts, setUserContexts] = useState<UserBarbershopContext[]>([]);
   const selectedBarbershopIdRef = useRef<string | null>(null);
+  const bootstrappedUserIdRef = useRef<string | null>(null);
 
   const checkOnboardingState = useCallback(async (): Promise<OnboardingState> => {
     if (!isSupabaseConfigured() || !sessionRef.current?.user?.id) {
@@ -239,6 +282,7 @@ export const AppProvider: React.FC<{
     setAuthContext(null);
     setUserContexts([]);
     selectedBarbershopIdRef.current = null;
+    bootstrappedUserIdRef.current = null;
     setSession(null);
     sessionRef.current = null;
   }, []);
@@ -314,13 +358,16 @@ export const AppProvider: React.FC<{
 
   const bootstrapSession = useCallback(async (currentSession: Session | null) => {
     const requestId = ++bootRequestIdRef.current;
+    const incomingUserId = currentSession?.user?.id ?? null;
     console.info('[BOOT] Iniciando bootstrapSession', {
       requestId,
       hasSession: Boolean(currentSession),
-      userId: currentSession?.user?.id ?? null
+      userId: incomingUserId
     });
 
-    setIsLoading(true);
+    if (bootstrappedUserIdRef.current !== incomingUserId) {
+      setIsLoading(true);
+    }
 
     try {
       if (isPublicRoute) {
@@ -368,6 +415,7 @@ export const AppProvider: React.FC<{
       setUserContexts(resolvedAuthCtx.userContexts);
       setActiveContext(resolvedSingleCtx);
       setAuthenticatedUserId(sessionUserId);
+      bootstrappedUserIdRef.current = sessionUserId;
 
       // Compatibilidade retroativa para onboardingState
       const onbState: OnboardingState = {
@@ -647,7 +695,13 @@ export const AppProvider: React.FC<{
       // Cargas não essenciais (notificações e barbershop metadata secundária)
       if (resolvedRole) {
         try {
-          const dbNotifications = await supabaseService.getNotifications(barbershopId, resolvedRole, sessionUserId);
+          const targetStaffProfileId =
+            activeStaffUser?.id || effectiveSingleCtx.staffProfileId || sessionUserId;
+          const dbNotifications = await supabaseService.getNotifications(
+            barbershopId,
+            resolvedRole,
+            targetStaffProfileId
+          );
           if (requestId === bootRequestIdRef.current) setNotifications(dbNotifications);
         } catch (notifErr) {
           console.warn('[STORE] Aviso ao buscar notificações secundárias:', notifErr);
@@ -800,16 +854,27 @@ export const AppProvider: React.FC<{
 
       if (event === 'INITIAL_SESSION') return;
 
-      sessionRef.current = newSession;
-      setSession(newSession);
-
       if (event === 'SIGNED_OUT' || !newSession) {
+        bootstrappedUserIdRef.current = null;
         resetStore();
         setIsLoading(false);
         if (isFirstLoad.current) {
           isFirstLoad.current = false;
           onReadyRef.current?.();
         }
+        return;
+      }
+
+      sessionRef.current = newSession;
+      setSession(newSession);
+
+      // Eventos de manutenção/retorno de aba para o mesmo usuário já carregado em memória:
+      // atualizar apenas a sessão silenciosamente sem disparar bootstrapSession nem setIsLoading(true)
+      if (
+        event === 'TOKEN_REFRESHED' ||
+        event === 'USER_UPDATED' ||
+        (newSession.user?.id && newSession.user.id === bootstrappedUserIdRef.current)
+      ) {
         return;
       }
 
@@ -821,7 +886,7 @@ export const AppProvider: React.FC<{
     };
   }, [isPublicRoute, bootstrapSession, resetStore]);
 
-  // Supabase Realtime Subscription
+  // Supabase Realtime Subscription (Appointments + Notifications)
   useEffect(() => {
     if (!isSupabaseConfigured() || !session?.user?.id || !activeTenant?.id) return;
 
@@ -831,15 +896,107 @@ export const AppProvider: React.FC<{
     const barbershopId = activeTenant.id;
     if (!barbershopId) return;
 
+    const handleIncomingRealtimeNotification = (rawRow: any) => {
+      if (isCancelled || !rawRow) return;
+      const staffMap = new Map<string, string>();
+      (staffRef.current || []).forEach((s: any) => {
+        if (s.id && s.name) staffMap.set(s.id, s.name);
+      });
+
+      const mapped: AppNotification = supabaseService.mapDbNotificationToApp(
+        rawRow,
+        barbershopId,
+        staffMap
+      );
+
+      // Filtro de escopo para barbeiro da equipe (role === 'staff')
+      const roleNow = userRoleRef.current;
+      const myStaffId = currentStaffRef.current?.id || activeStaffProfileIdRef.current;
+      if (roleNow === 'staff' && mapped.staffId && myStaffId && mapped.staffId !== myStaffId) {
+        return;
+      }
+
+      let wasAdded = false;
+      const getSemanticType = (type?: string) =>
+        ['new_appointment', 'appointment_created', 'appointment_confirmed'].includes(type || '')
+          ? 'new_appointment'
+          : type || 'info';
+
+      setNotifications((prev) => {
+        if (prev.some((n) => n.id === mapped.id)) return prev;
+        const incomingAptId = mapped.data?.appointment_id || mapped.meta?.appointmentId || mapped.data?.appointmentId || mapped.meta?.appointment_id;
+        if (incomingAptId) {
+          const incomingSem = getSemanticType(mapped.type);
+          const recentDup = prev.some((n) => {
+            const existingAptId = n.data?.appointment_id || n.meta?.appointmentId || n.data?.appointmentId || n.meta?.appointment_id;
+            if (existingAptId !== incomingAptId) return false;
+            return getSemanticType(n.type) === incomingSem;
+          });
+          if (recentDup) return prev;
+        }
+        wasAdded = true;
+        return [mapped, ...prev];
+      });
+
+      if (wasAdded && !mapped.read) {
+        triggerRealtimeToast(mapped);
+      }
+    };
+
+    const syncRecentNotificationsFallback = () => {
+      setTimeout(async () => {
+        if (isCancelled) return;
+        const roleNow = userRoleRef.current || 'admin_owner';
+        const myStaffId =
+          currentStaffRef.current?.id || activeStaffProfileIdRef.current || session?.user?.id;
+        try {
+          const latestList = await supabaseService.getNotifications(barbershopId, roleNow, myStaffId);
+          if (isCancelled || !Array.isArray(latestList)) return;
+
+          const getSemanticType = (type?: string) =>
+            ['new_appointment', 'appointment_created', 'appointment_confirmed'].includes(type || '')
+              ? 'new_appointment'
+              : type || 'info';
+
+          let newestUnseen: AppNotification | null = null;
+          setNotifications((prev) => {
+            const prevIds = new Set(prev.map((p) => p.id));
+            const prevAptSem = new Set(
+              prev
+                .map((p) => {
+                  const aId = p.data?.appointment_id || p.meta?.appointmentId || p.data?.appointmentId || p.meta?.appointment_id;
+                  return aId ? `${aId}::${getSemanticType(p.type)}` : null;
+                })
+                .filter(Boolean)
+            );
+            const brandNew = latestList.filter((item) => {
+              if (prevIds.has(item.id) || item.read) return false;
+              const aId = item.data?.appointment_id || item.meta?.appointmentId || item.data?.appointmentId || item.meta?.appointment_id;
+              if (aId && prevAptSem.has(`${aId}::${getSemanticType(item.type)}`)) return false;
+              return Date.now() - item.createdAt < 15000;
+            });
+            if (brandNew.length > 0) {
+              newestUnseen = brandNew[0];
+            }
+            return latestList;
+          });
+
+          if (newestUnseen) {
+            triggerRealtimeToast(newestUnseen);
+          }
+        } catch {}
+      }, 650);
+    };
+
     channel = supabase
-      .channel(`appointments_${barbershopId}`)
+      .channel(`realtime_shop_${barbershopId}`)
       .on(
         'postgres_changes',
         {
           event: '*',
           schema: 'public',
           table: 'appointments',
-          filter: `barbershop_id=eq.${barbershopId}`
+          filter: `barbershop_id=eq.${barbershopId}`,
         },
         (payload) => {
           if (isCancelled) return;
@@ -847,9 +1004,19 @@ export const AppProvider: React.FC<{
 
           if (eventType === 'INSERT' || eventType === 'UPDATE') {
             if (!newRecord.barbershop_id) {
-              console.error(`[Realtime appointments] Registro recebido sem barbershop_id:`, newRecord.id);
+              console.error(
+                `[Realtime appointments] Registro recebido sem barbershop_id:`,
+                newRecord.id
+              );
               return;
             }
+
+            if (newRecord.status === 'cancelled') {
+              setAppointments((prev) => prev.filter((a) => a.id !== newRecord.id));
+              syncRecentNotificationsFallback();
+              return;
+            }
+
             const apt = {
               id: newRecord.id,
               tenantId: newRecord.barbershop_id,
@@ -864,12 +1031,16 @@ export const AppProvider: React.FC<{
               duration: newRecord.duration,
               status: newRecord.status,
               observation: newRecord.observation,
-              createdAt: new Date(newRecord.created_at).getTime()
+              createdAt: new Date(newRecord.created_at).getTime(),
             } as Appointment;
-            
-            setAppointments(prev => {
-              const index = prev.findIndex(a => a.id === apt.id);
-              
+
+            if (eventType === 'INSERT') {
+              syncRecentNotificationsFallback();
+            }
+
+            setAppointments((prev) => {
+              const index = prev.findIndex((a) => a.id === apt.id);
+
               if (index !== -1) {
                 if (!apt.date || !apt.time || !apt.clientName) {
                   return prev;
@@ -899,12 +1070,14 @@ export const AppProvider: React.FC<{
                   return prev;
                 }
 
-                const isUUID = (id: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
-                const tempIndex = prev.findIndex(a => 
-                  !isUUID(a.id) && 
-                  a.date === apt.date && 
-                  a.time === apt.time && 
-                  a.clientName === apt.clientName
+                const isUUID = (id: string) =>
+                  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+                const tempIndex = prev.findIndex(
+                  (a) =>
+                    !isUUID(a.id) &&
+                    a.date === apt.date &&
+                    a.time === apt.time &&
+                    a.clientName === apt.clientName
                 );
 
                 if (tempIndex !== -1) {
@@ -914,11 +1087,33 @@ export const AppProvider: React.FC<{
                 }
                 return [...prev, apt];
               }
-              
+
               return prev;
             });
           } else if (eventType === 'DELETE') {
-            setAppointments(prev => prev.filter(a => a.id !== oldRecord.id));
+            setAppointments((prev) => prev.filter((a) => a.id !== oldRecord.id));
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `barbershop_id=eq.${barbershopId}`,
+        },
+        (payload) => {
+          if (isCancelled) return;
+          const { eventType, new: newRecord, old: oldRecord } = payload;
+          if (eventType === 'INSERT') {
+            handleIncomingRealtimeNotification(newRecord);
+          } else if (eventType === 'UPDATE' && newRecord) {
+            setNotifications((prev) =>
+              prev.map((n) => (n.id === newRecord.id ? { ...n, read: Boolean(newRecord.read) } : n))
+            );
+          } else if (eventType === 'DELETE' && oldRecord) {
+            setNotifications((prev) => prev.filter((n) => n.id !== oldRecord.id));
           }
         }
       )
@@ -930,7 +1125,7 @@ export const AppProvider: React.FC<{
         supabase.removeChannel(channel);
       }
     };
-  }, [session?.user?.id, activeTenant?.id]);
+  }, [session?.user?.id, activeTenant?.id, triggerRealtimeToast]);
 
   // Sync to LocalStorage (Cache) - Apenas se NÃO estiver logado como barbeiro
   useEffect(() => {
@@ -1266,42 +1461,59 @@ export const AppProvider: React.FC<{
 
     try {
       if (isSupabaseConfigured()) {
-        await supabaseService.addNotification({
+        const created = await supabaseService.addNotification({
           tenantId: resolvedTenantId,
           staffId: n.staffId || null,
           title: n.title,
           message: n.message,
           type: n.type,
           meta: n.meta,
+          data: n.data,
           priority: n.priority,
           expiresAt: n.expiresAt,
           groupKey: n.groupKey,
         });
-        
-        const currentSession = sessionRef.current;
+
         const resolvedRole = userRole || 'client';
         if (resolvedRole !== 'client') {
-          const dbNotifications = await supabaseService.getNotifications(resolvedTenantId, resolvedRole, currentSession?.user?.id);
-          setNotifications(dbNotifications);
+          const myStaffId =
+            currentStaff?.id || activeStaffProfileId || sessionRef.current?.user?.id;
+          if (created) {
+            if (resolvedRole === 'staff' && created.staffId && myStaffId && created.staffId !== myStaffId) {
+              return;
+            }
+            const getSemanticType = (type?: string) =>
+              ['new_appointment', 'appointment_created', 'appointment_confirmed'].includes(type || '')
+                ? 'new_appointment'
+                : type || 'info';
+            setNotifications((prev) => {
+              if (prev.some((existing) => existing.id === created.id)) return prev;
+              const createdAptId = created.data?.appointment_id || created.meta?.appointmentId || created.data?.appointmentId || created.meta?.appointment_id;
+              if (createdAptId) {
+                const createdSem = getSemanticType(created.type);
+                const hasSemanticDup = prev.some((existing) => {
+                  const exAptId = existing.data?.appointment_id || existing.meta?.appointmentId || existing.data?.appointmentId || existing.meta?.appointment_id;
+                  return exAptId === createdAptId && getSemanticType(existing.type) === createdSem;
+                });
+                if (hasSemanticDup) return prev;
+              }
+              return [created, ...prev];
+            });
+          } else {
+            const dbNotifications = await supabaseService.getNotifications(
+              resolvedTenantId,
+              resolvedRole,
+              myStaffId
+            );
+            setNotifications(dbNotifications);
+          }
         }
       } else {
         const localKey = `meucorte_notifications_${resolvedTenantId}`;
         const stored = localStorage.getItem(localKey) || '[]';
         const all: AppNotification[] = JSON.parse(stored);
 
-
-        if (n.groupKey) {
-          const existingGroup = all.find(x => x.groupKey === n.groupKey && !x.read && (x.staffId === n.staffId || (!x.staffId && !n.staffId)));
-          if (existingGroup) {
-            existingGroup.groupCount = (existingGroup.groupCount || 1) + 1;
-            existingGroup.createdAt = Date.now();
-            existingGroup.meta = { ...existingGroup.meta, ...n.meta, lastGroupUpdate: Date.now() };
-            localStorage.setItem(localKey, JSON.stringify(all));
-            setNotifications([...all]);
-            return;
-          }
-        }
-
+        const mergedData = { ...(n.meta || {}), ...(n.data || {}), staff_id: n.staffId || null };
         const newNotif: AppNotification = {
           id: crypto.randomUUID(),
           tenantId: resolvedTenantId,
@@ -1315,52 +1527,33 @@ export const AppProvider: React.FC<{
           expiresAt: n.expiresAt,
           groupKey: n.groupKey,
           groupCount: 1,
-          meta: n.meta
+          data: mergedData,
+          meta: mergedData,
         };
         all.unshift(newNotif);
-        localStorage.setItem(localKey, JSON.stringify(all));
-        
-        setNotifications(prev => {
-          
-
-          if (n.groupKey) {
-            const groupIndex = prev.findIndex(x => x.groupKey === n.groupKey && !x.read && (x.staffId === n.staffId || (!x.staffId && !n.staffId)));
-            if (groupIndex !== -1) {
-              const newPrev = [...prev];
-              newPrev[groupIndex] = {
-                ...newPrev[groupIndex],
-                groupCount: (newPrev[groupIndex].groupCount || 1) + 1,
-                createdAt: Date.now(),
-                meta: { ...newPrev[groupIndex].meta, ...n.meta, lastGroupUpdate: Date.now() }
-              };
-              return newPrev;
-            }
-          }
-
-          return [newNotif, ...prev];
-        });
+        localStorage.setItem(localKey, JSON.stringify(all.slice(0, 60)));
+        setNotifications((prev) => [newNotif, ...prev]);
       }
     } catch (e) {
       console.error('Erro ao adicionar notificação no Store:', e);
     }
-  }, [activeTenant, activeBarbershopId, userRole]);
+  }, [activeTenant, activeBarbershopId, userRole, currentStaff?.id, activeStaffProfileId]);
 
   const markNotificationAsRead = useCallback(async (id: string) => {
     const resolvedTenantId = activeBarbershopId || activeTenant?.id || '';
     if (!resolvedTenantId) return;
 
     try {
+      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
       if (isSupabaseConfigured()) {
         await supabaseService.markNotificationAsRead(id, resolvedTenantId);
-        setNotifications(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
       } else {
         const localKey = `meucorte_notifications_${resolvedTenantId}`;
         const stored = localStorage.getItem(localKey);
         if (stored) {
           const all = JSON.parse(stored);
-          const updated = all.map((n: any) => n.id === id ? { ...n, read: true } : n);
+          const updated = all.map((n: any) => (n.id === id ? { ...n, read: true } : n));
           localStorage.setItem(localKey, JSON.stringify(updated));
-          setNotifications(updated);
         }
       }
     } catch (e) {
@@ -1373,11 +1566,17 @@ export const AppProvider: React.FC<{
     if (!resolvedTenantId) return;
 
     try {
-      const currentSession = sessionRef.current;
+      const unreadIds = notifications.filter((n) => !n.read).map((n) => n.id);
+      setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
       const resolvedRole = userRole || 'client';
+      const myStaffId = currentStaff?.id || activeStaffProfileId || sessionRef.current?.user?.id;
       if (isSupabaseConfigured()) {
-        await supabaseService.markAllNotificationsAsRead(resolvedTenantId, resolvedRole, currentSession?.user?.id);
-        setNotifications(prev => prev.map(n => ({ ...n, read: true })));
+        await supabaseService.markAllNotificationsAsRead(
+          resolvedTenantId,
+          resolvedRole,
+          myStaffId,
+          unreadIds
+        );
       } else {
         const localKey = `meucorte_notifications_${resolvedTenantId}`;
         const stored = localStorage.getItem(localKey);
@@ -1385,22 +1584,44 @@ export const AppProvider: React.FC<{
           const all = JSON.parse(stored);
           const updated = all.map((n: any) => ({ ...n, read: true }));
           localStorage.setItem(localKey, JSON.stringify(updated));
-          setNotifications(updated);
         }
       }
     } catch (e) {
       console.error('Erro ao marcar todas notificações como lidas no Store:', e);
     }
-  }, [activeTenant, activeBarbershopId, userRole]);
+  }, [activeTenant, activeBarbershopId, userRole, currentStaff?.id, activeStaffProfileId, notifications]);
+
+  const clearReadNotifications = useCallback(async () => {
+    const resolvedTenantId = activeBarbershopId || activeTenant?.id || '';
+    if (!resolvedTenantId) return;
+
+    try {
+      const readIds = notifications.filter((n) => n.read).map((n) => n.id);
+      setNotifications((prev) => prev.filter((n) => !n.read));
+      if (isSupabaseConfigured()) {
+        await supabaseService.clearReadNotifications(resolvedTenantId, readIds);
+      } else {
+        const localKey = `meucorte_notifications_${resolvedTenantId}`;
+        const stored = localStorage.getItem(localKey);
+        if (stored) {
+          const all = JSON.parse(stored);
+          const updated = all.filter((n: any) => !n.read);
+          localStorage.setItem(localKey, JSON.stringify(updated));
+        }
+      }
+    } catch (e) {
+      console.error('Erro ao limpar notificações lidas no Store:', e);
+    }
+  }, [activeTenant, activeBarbershopId, notifications]);
 
   const deleteNotification = useCallback(async (id: string) => {
     const resolvedTenantId = activeBarbershopId || activeTenant?.id || '';
     if (!resolvedTenantId) return;
 
     try {
+      setNotifications((prev) => prev.filter((n) => n.id !== id));
       if (isSupabaseConfigured()) {
         await supabaseService.deleteNotification(id, resolvedTenantId);
-        setNotifications(prev => prev.filter(n => n.id !== id));
       } else {
         const localKey = `meucorte_notifications_${resolvedTenantId}`;
         const stored = localStorage.getItem(localKey);
@@ -1408,7 +1629,6 @@ export const AppProvider: React.FC<{
           const all = JSON.parse(stored);
           const updated = all.filter((n: any) => n.id !== id);
           localStorage.setItem(localKey, JSON.stringify(updated));
-          setNotifications(updated);
         }
       }
     } catch (e) {
@@ -1551,13 +1771,29 @@ export const AppProvider: React.FC<{
       return [...prev, normalizedSavedApt];
     });
 
-    const normalizedPhone = normalizePhone(normalizedSavedApt.phone);
+    const normalizedPhone = normalizePhone(normalizedSavedApt.phone || '');
+    const customerKey = normalizedPhone || `walkin_${normalizedSavedApt.id || Date.now()}`;
     setCustomers(prev => {
-      const existing = prev[normalizedPhone];
-      if (existing) return { ...prev, [normalizedPhone]: { ...existing, name: normalizedSavedApt.clientName, phone: normalizedSavedApt.phone } };
+      const existing = normalizedPhone ? prev[normalizedPhone] : undefined;
+      if (existing) {
+        return {
+          ...prev,
+          [normalizedPhone]: {
+            ...existing,
+            name: normalizedSavedApt.clientName || existing.name,
+            phone: normalizedSavedApt.phone || existing.phone
+          }
+        };
+      }
       return {
         ...prev,
-        [normalizedPhone]: { phone: normalizedSavedApt.phone, name: normalizedSavedApt.clientName, cutCount: 0, history: [], photos: [] }
+        [customerKey]: {
+          phone: normalizedSavedApt.phone || '',
+          name: normalizedSavedApt.clientName,
+          cutCount: 0,
+          history: [],
+          photos: []
+        }
       };
     });
 
@@ -1579,88 +1815,100 @@ export const AppProvider: React.FC<{
       });
     }
 
-    // Criar notificações operacionais automáticas com o UUID persistido
-    const createAptNotifications = async () => {
-      try {
-        const staffName = staff.find(s => s.id === normalizedSavedApt.staffId)?.name || 'Profissional';
-        const formattedDate = normalizedSavedApt.date.split('-').reverse().join('/');
-        
-        await addNotification({
-          tenantId: resolvedTenantId,
-          staffId: normalizedSavedApt.staffId !== resolvedTenantId ? normalizedSavedApt.staffId : null,
-          title: 'Agendamento Confirmado',
-          message: `O agendamento de ${normalizedSavedApt.clientName} para o serviço de ${normalizedSavedApt.service} no dia ${formattedDate} às ${normalizedSavedApt.time} com ${staffName} foi confirmado.`,
-          type: 'appointment_confirmed',
-          priority: 'medium',
-          groupKey: 'appointment_confirmed',
-          expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).getTime(),
-          meta: {
-            appointmentId: normalizedSavedApt.id,
-            clientPhone: normalizedSavedApt.phone,
-            price: normalizedSavedApt.price,
-            date: normalizedSavedApt.date,
-            time: normalizedSavedApt.time
-          }
-        });
+    // Quando o Supabase está configurado, a trigger trg_notify_appointment_events no banco já cria a notificação atomicamente (e o Realtime / fallback sincroniza 1 única vez).
+    // Só criamos manualmente no frontend em modo offline / localStorage.
+    if (!isSupabaseConfigured()) {
+      const createAptNotifications = async () => {
+        try {
+          const staffName = staff.find((s) => s.id === normalizedSavedApt.staffId)?.name || 'Profissional';
+          const formattedDate = normalizedSavedApt.date.split('-').reverse().slice(0, 2).join('/');
 
-        if (normalizedSavedApt.staffId && normalizedSavedApt.staffId !== resolvedTenantId) {
           await addNotification({
             tenantId: resolvedTenantId,
-            staffId: null, // direcional ao admin
-            title: 'Novo Agendamento Criado',
-            message: `Novo agendamento de ${normalizedSavedApt.clientName} com o profissional ${staffName} para ${normalizedSavedApt.service} no dia ${formattedDate} às ${normalizedSavedApt.time}.`,
-            type: 'appointment_created',
+            staffId: normalizedSavedApt.staffId || null,
+            title: 'Novo agendamento',
+            message: `${normalizedSavedApt.clientName} agendou ${normalizedSavedApt.service} para ${formattedDate} às ${normalizedSavedApt.time} (${staffName})`,
+            type: 'new_appointment',
             priority: 'medium',
-            groupKey: 'appointment_created',
-            expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).getTime(),
             meta: {
+              appointment_id: normalizedSavedApt.id,
               appointmentId: normalizedSavedApt.id,
+              client_name: normalizedSavedApt.clientName,
+              client_phone: normalizedSavedApt.phone,
               clientPhone: normalizedSavedApt.phone,
+              staff_id: normalizedSavedApt.staffId || null,
+              staff_name: staffName,
+              service_name: normalizedSavedApt.service,
               price: normalizedSavedApt.price,
               date: normalizedSavedApt.date,
-              time: normalizedSavedApt.time
-            }
+              time: normalizedSavedApt.time,
+            },
           });
+        } catch (err) {
+          console.error('Erro ao disparar notificações de criação de agendamento:', err);
         }
-      } catch (err) {
-        console.error('Erro ao disparar notificações de criação de agendamento:', err);
-      }
-    };
-    createAptNotifications();
+      };
+      createAptNotifications();
+    }
 
     return normalizedSavedApt;
-  }, [activeBarbershopId, staff, services, userRole, addNotification, activeTenant]);
+  }, [activeBarbershopId, staff, services, userRole, addNotification, activeTenant, currentStaff?.id]);
 
   const updateAppointment = useCallback(async (id: string, updates: Partial<Appointment>) => {
-    let updatedApt: Appointment | undefined;
-    
-    setAppointments(prev => {
-      const updated = prev.map(apt => {
-        if (apt.id === id) {
-          updatedApt = { ...apt, ...updates };
-          return updatedApt;
-        }
-        return apt;
-      });
-      return updated;
-    });
+    const existingApt = appointmentsRef.current.find(a => a.id === id);
+    const mergedApt: Appointment | undefined = existingApt
+      ? normalizeAppointment({ ...existingApt, ...updates })
+      : undefined;
 
-    if (updatedApt) {
+    setAppointments(prev =>
+      prev.map(apt => (apt.id === id ? normalizeAppointment({ ...apt, ...updates }) : apt))
+    );
+
+    if (mergedApt) {
+      if (mergedApt.date) {
+        skipNextFetchRef.current[mergedApt.date] = true;
+      }
+      if (existingApt?.date && existingApt.date !== mergedApt.date) {
+        skipNextFetchRef.current[existingApt.date] = true;
+      }
+
+      const normalizedPhone = normalizePhone(mergedApt.phone || '');
+      if (normalizedPhone || mergedApt.clientName) {
+        const customerKey = normalizedPhone || `walkin_${mergedApt.id}`;
+        setCustomers(prev => {
+          const existingCust = normalizedPhone ? prev[normalizedPhone] : prev[customerKey];
+          if (existingCust) {
+            return {
+              ...prev,
+              [normalizedPhone || customerKey]: {
+                ...existingCust,
+                name: mergedApt.clientName || existingCust.name,
+                phone: mergedApt.phone ?? existingCust.phone,
+              },
+            };
+          }
+          return prev;
+        });
+      }
+
       try {
         const currentSession = sessionRef.current;
         if (currentSession) {
-          const savedApt = await supabaseService.saveAppointment(updatedApt);
-          const normalizedSavedApt = normalizeAppointment(savedApt);
-          // Ensure local state has the correct ID (though for update it should already match)
-          if (normalizedSavedApt.id !== id) {
-             setAppointments(prev => prev.map(a => a.id === id ? normalizedSavedApt : a));
-          }
+          const resolvedTenantId = mergedApt.tenantId || activeBarbershopId || activeTenant?.id || '';
+          const savedApt = await supabaseService.saveAppointment(mergedApt, resolvedTenantId || undefined);
+          const normalizedSavedApt = normalizeAppointment({
+            ...mergedApt,
+            ...savedApt,
+            duration: updates.duration ?? savedApt.duration ?? mergedApt.duration,
+          });
+          setAppointments(prev => prev.map(a => (a.id === id ? normalizedSavedApt : a)));
         }
       } catch (e) {
         console.error("Supabase sync error", e);
+        throw e;
       }
     }
-  }, []);
+  }, [activeBarbershopId, activeTenant?.id]);
 
   const finishAppointment = useCallback(async (id: string) => {
     const isUuid = (value: string) =>
@@ -1721,7 +1969,10 @@ export const AppProvider: React.FC<{
 
       const previousStatus = apt.status;
 
-      // 1. Atualização otimista imediata para evitar flicker na UI
+      // 1. Atualização otimista imediata para evitar flicker na UI e proteger contra fetch concorrente
+      if (apt.date) {
+        skipNextFetchRef.current[apt.date] = true;
+      }
       setAppointments(prevApts => 
         prevApts.map(a => a.id === id ? { ...a, status: 'completed' } : a)
       );
@@ -1737,26 +1988,102 @@ export const AppProvider: React.FC<{
         throw rpcErr;
       }
       const completedApt = res.appointment;
+      if (completedApt?.date) {
+        skipNextFetchRef.current[completedApt.date] = true;
+      }
 
       if (completedApt) {
         setAppointments(prevApts => 
-          prevApts.map(a => a.id === id ? { ...a, ...completedApt, status: 'completed' } : a)
+          prevApts.map(a => {
+            if (a.id !== id) return a;
+            return {
+              ...a,
+              status: 'completed',
+              ...(completedApt.date ? { date: completedApt.date } : {}),
+              ...(completedApt.time ? { time: completedApt.time } : {}),
+              ...(completedApt.price !== undefined && completedApt.price > 0 ? { price: completedApt.price } : {}),
+              ...(completedApt.clientName ? { clientName: completedApt.clientName } : {}),
+              ...(completedApt.service ? { service: completedApt.service } : {}),
+              ...(completedApt.staffId !== undefined && completedApt.staffId !== null ? { staffId: completedApt.staffId } : {}),
+            };
+          })
         );
       }
 
-      // 2. Atualizar contadores do cliente localmente
+      // 2. Atualizar contadores e histórico do cliente localmente (com status explícito)
       const normalizedPhone = normalizePhone(apt.phone);
-      setCustomers(prevCusts => {
-        const customer = prevCusts[normalizedPhone] || { phone: apt.phone, name: apt.clientName, cutCount: 0, history: [], photos: [] };
-        return {
-          ...prevCusts,
-          [normalizedPhone]: {
-            ...customer,
-            cutCount: (customer.cutCount || 0) + 1,
-            history: [{ date: apt.date, time: apt.time, service: apt.service, price: apt.price }, ...(customer.history || [])]
-          }
-        };
-      });
+      if (normalizedPhone) {
+        setCustomers(prevCusts => {
+          const existingEntry = (Object.entries(prevCusts) as [string, Customer][]).find(
+            ([k, c]) => k === normalizedPhone || (c.phoneNormalized || normalizePhone(c.phone)) === normalizedPhone
+          );
+          const key = existingEntry ? existingEntry[0] : normalizedPhone;
+          const customer = existingEntry
+            ? existingEntry[1]
+            : {
+                phone: apt.phone,
+                phoneNormalized: normalizedPhone,
+                phone_normalized: normalizedPhone,
+                name: apt.clientName,
+                cutCount: 0,
+                noShowCount: 0,
+                totalVisits: 0,
+                totalSpent: 0,
+                history: [],
+                photos: []
+              };
+
+          const newHistoryItem = {
+            date: apt.date,
+            time: apt.time,
+            service: apt.service,
+            price: Number(apt.price || 0),
+            status: 'completed' as const
+          };
+
+          return {
+            ...prevCusts,
+            [key]: {
+              ...customer,
+              cutCount: (customer.cutCount || 0) + 1,
+              totalVisits: (customer.totalVisits ?? customer.cutCount ?? 0) + 1,
+              totalSpent: Number(customer.totalSpent || 0) + Number(apt.price || 0),
+              lastVisit: apt.date,
+              history: [newHistoryItem, ...(customer.history || [])]
+            }
+          };
+        });
+
+        // Reconciliar métricas do cliente no Supabase (corrige divergência de formato de telefone na RPC e garante criação do cliente)
+        const resolvedBarbershopId = apt.tenantId || activeTenant?.id || activeBarbershopId || undefined;
+        supabaseService
+          .reconcileCustomerMetrics(apt.phone, apt.clientName, resolvedBarbershopId)
+          .then(reconciled => {
+            if (!reconciled) return;
+            setCustomers(prevCusts => {
+              const existingEntry = (Object.entries(prevCusts) as [string, Customer][]).find(
+                ([k, c]) => k === normalizedPhone || (c.phoneNormalized || normalizePhone(c.phone)) === normalizedPhone
+              );
+              const key = existingEntry ? existingEntry[0] : normalizedPhone;
+              const existing = existingEntry?.[1];
+              if (!existing) return prevCusts;
+              return {
+                ...prevCusts,
+                [key]: {
+                  ...existing,
+                  ...(reconciled.customerId ? { id: reconciled.customerId } : {}),
+                  cutCount: reconciled.cutCount,
+                  noShowCount: reconciled.noShowCount,
+                  totalVisits: reconciled.totalVisits,
+                  totalSpent: reconciled.totalSpent,
+                  ...(reconciled.lastVisit ? { lastVisit: reconciled.lastVisit } : {}),
+                  history: reconciled.history.length > 0 ? reconciled.history : existing.history
+                }
+              };
+            });
+          })
+          .catch(err => console.warn('[finishAppointment] Aviso ao reconciliar cliente:', err));
+      }
 
       // 3. Atualizar transação financeira retornada pela RPC (ou consultar no banco)
       if (res.transaction) {
@@ -1835,57 +2162,64 @@ export const AppProvider: React.FC<{
       await supabaseService.markAppointmentNoShow(id);
 
       const normalizedPhone = normalizePhone(apt.phone);
-      setCustomers(prevCusts => {
-        const customer = prevCusts[normalizedPhone] || { phone: apt.phone, name: apt.clientName, cutCount: 0, noShowCount: 0, history: [], photos: [] };
-        return {
-          ...prevCusts,
-          [normalizedPhone]: {
-            ...customer,
-            noShowCount: (customer.noShowCount || 0) + 1,
-            history: [{ date: apt.date, time: apt.time, service: 'Falta registrada', price: 0 }, ...(customer.history || [])]
-          }
-        };
-      });
+      if (normalizedPhone) {
+        setCustomers(prevCusts => {
+          const existingEntry = (Object.entries(prevCusts) as [string, Customer][]).find(
+            ([k, c]) => k === normalizedPhone || (c.phoneNormalized || normalizePhone(c.phone)) === normalizedPhone
+          );
+          const key = existingEntry ? existingEntry[0] : normalizedPhone;
+          const customer = existingEntry
+            ? existingEntry[1]
+            : {
+                phone: apt.phone,
+                phoneNormalized: normalizedPhone,
+                phone_normalized: normalizedPhone,
+                name: apt.clientName,
+                cutCount: 0,
+                noShowCount: 0,
+                history: [],
+                photos: []
+              };
+          return {
+            ...prevCusts,
+            [key]: {
+              ...customer,
+              noShowCount: (customer.noShowCount || 0) + 1,
+              history: [{ date: apt.date, time: apt.time, service: 'Falta registrada', price: 0, status: 'no-show' as const }, ...(customer.history || [])]
+            }
+          };
+        });
 
-      // Disparar notificações automáticas
+        const resolvedBarbershopId = apt.tenantId || activeTenant?.id || activeBarbershopId || undefined;
+        supabaseService.reconcileCustomerMetrics(apt.phone, apt.clientName, resolvedBarbershopId).catch(() => {});
+      }
+
+      // Disparar notificação automática de falta (No-Show)
       const resolvedTenantId = apt.tenantId || activeBarbershopId || activeTenant?.id || '';
       if (resolvedTenantId) {
-        const formattedDate = apt.date.split('-').reverse().join('/');
+        const formattedDate = apt.date.split('-').reverse().slice(0, 2).join('/');
+        const staffName = staff.find((s) => s.id === apt.staffId)?.name || null;
         addNotification({
           tenantId: resolvedTenantId,
-          staffId: apt.staffId !== resolvedTenantId ? apt.staffId : null,
+          staffId: apt.staffId || null,
           title: 'Falta Registrada (No-Show)',
           message: `O cliente ${apt.clientName} não compareceu ao agendamento de ${apt.service} no dia ${formattedDate} às ${apt.time}.`,
           type: 'no_show_alert',
           priority: 'high',
-          groupKey: 'no_show',
-          expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).getTime(),
           meta: {
+            appointment_id: apt.id,
             appointmentId: apt.id,
+            client_name: apt.clientName,
+            client_phone: apt.phone,
             clientPhone: apt.phone,
+            staff_id: apt.staffId || null,
+            staff_name: staffName,
+            service_name: apt.service,
+            price: apt.price,
             date: apt.date,
-            time: apt.time
-          }
+            time: apt.time,
+          },
         }).catch(console.error);
-
-        if (apt.staffId && apt.staffId !== resolvedTenantId) {
-          addNotification({
-            tenantId: resolvedTenantId,
-            staffId: null,
-            title: 'Falta Registrada (No-Show)',
-            message: `Falta registrada para o cliente ${apt.clientName} no dia ${formattedDate} às ${apt.time} (Atendimento com colaborador).`,
-            type: 'no_show_alert',
-            priority: 'high',
-            groupKey: 'no_show',
-            expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).getTime(),
-            meta: {
-              appointmentId: apt.id,
-              clientPhone: apt.phone,
-              date: apt.date,
-              time: apt.time
-            }
-          }).catch(console.error);
-        }
       }
     } catch (err) {
       setAppointments(prevApts => 
@@ -2000,45 +2334,34 @@ export const AppProvider: React.FC<{
     if (aptToDelete) {
       const resolvedTenantId = aptToDelete.tenantId || activeBarbershopId || activeTenant?.id || '';
       if (resolvedTenantId) {
-        const formattedDate = aptToDelete.date.split('-').reverse().join('/');
+        const formattedDate = aptToDelete.date.split('-').reverse().slice(0, 2).join('/');
+        const staffName = staff.find((s) => s.id === aptToDelete?.staffId)?.name || null;
         addNotification({
           tenantId: resolvedTenantId,
-          staffId: aptToDelete.staffId !== resolvedTenantId ? aptToDelete.staffId : null,
-          title: 'Agendamento Cancelado',
-          message: `O agendamento do cliente ${aptToDelete.clientName} para o serviço de ${aptToDelete.service} no dia ${formattedDate} às ${aptToDelete.time} foi cancelado.`,
+          staffId: aptToDelete.staffId || null,
+          title: '⚠️ Agendamento cancelado',
+          message: `${aptToDelete.clientName} cancelou ${aptToDelete.service} do dia ${formattedDate} às ${aptToDelete.time}${
+            staffName ? ` (${staffName})` : ''
+          }`,
           type: 'appointment_cancelled',
-          priority: 'medium',
-          groupKey: 'appointment_cancelled',
-          expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).getTime(),
+          priority: 'high',
           meta: {
+            appointment_id: aptToDelete.id,
             appointmentId: aptToDelete.id,
+            client_name: aptToDelete.clientName,
+            client_phone: aptToDelete.phone,
             clientPhone: aptToDelete.phone,
+            staff_id: aptToDelete.staffId || null,
+            staff_name: staffName,
+            service_name: aptToDelete.service,
+            price: aptToDelete.price,
             date: aptToDelete.date,
-            time: aptToDelete.time
-          }
+            time: aptToDelete.time,
+          },
         }).catch(console.error);
-
-        if (aptToDelete.staffId && aptToDelete.staffId !== resolvedTenantId) {
-          addNotification({
-            tenantId: resolvedTenantId,
-            staffId: null,
-            title: 'Agendamento Cancelado',
-            message: `O agendamento de ${aptToDelete.clientName} com o profissional no dia ${formattedDate} às ${aptToDelete.time} foi cancelado.`,
-            type: 'appointment_cancelled',
-            priority: 'medium',
-            groupKey: 'appointment_cancelled',
-            expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).getTime(),
-            meta: {
-              appointmentId: aptToDelete.id,
-              clientPhone: aptToDelete.phone,
-              date: aptToDelete.date,
-              time: aptToDelete.time
-            }
-          }).catch(console.error);
-        }
       }
     }
-  }, [activeBarbershopId, activeTenant, addNotification]);
+  }, [activeBarbershopId, activeTenant, addNotification, staff]);
 
   const updateCustomerPhoto = useCallback(async (phone: string, base64Photo: string, description?: string) => {
     const val = validateBrazilianPhone(phone);
@@ -2049,17 +2372,36 @@ export const AppProvider: React.FC<{
       date: new Date().toISOString().substring(0, 10)
     };
 
+    const matchedApt = appointmentsRef.current.find(a => normalizePhone(a.phone) === normalizedPhone);
+    const fallbackName = matchedApt?.clientName || 'Cliente';
+
     setCustomers(prev => {
-      const customer = (Object.values(prev) as Customer[]).find(c => (c.phoneNormalized || normalizePhone(c.phone)) === normalizedPhone) || prev[normalizedPhone];
-      if (!customer) return prev;
-      const key = customer.phoneNormalized || normalizedPhone;
-      const updatedCust = { ...customer, photos: [newPhoto, ...customer.photos] };
+      const existingEntry = (Object.entries(prev) as [string, Customer][]).find(
+        ([k, c]) => k === normalizedPhone || (c.phoneNormalized || normalizePhone(c.phone)) === normalizedPhone
+      );
+      const key = existingEntry ? existingEntry[0] : normalizedPhone;
+      const customer: Customer = existingEntry
+        ? existingEntry[1]
+        : {
+            phone,
+            phoneNormalized: normalizedPhone,
+            phone_normalized: normalizedPhone,
+            name: fallbackName,
+            cutCount: 0,
+            noShowCount: 0,
+            history: [],
+            photos: []
+          };
+      const updatedCust: Customer = {
+        ...customer,
+        photos: [newPhoto, ...(customer.photos || [])]
+      };
       return { ...prev, [key]: updatedCust };
     });
 
     const currentSession = sessionRef.current;
     if (currentSession) {
-      supabaseService.addCustomerPhoto(phone, newPhoto).catch(console.error);
+      await supabaseService.addCustomerPhoto(phone, newPhoto, fallbackName);
     }
   }, []);
 
@@ -2343,45 +2685,52 @@ export const AppProvider: React.FC<{
   }, [authenticatedUserId]);
 
   const addCustomer = useCallback(async (customer: Customer): Promise<Customer> => {
-    const validation = validateBrazilianPhone(customer.phone);
-    if (!validation.valid) {
-      throw new Error(validation.message || 'Telefone inválido. Digite o DDD + número (10 ou 11 dígitos).');
+    const rawDigits = (customer.phone || '').replace(/\D/g, '');
+    let normalized = '';
+
+    if (rawDigits.length > 0) {
+      const validation = validateBrazilianPhone(customer.phone);
+      if (!validation.valid) {
+        throw new Error(validation.message || 'Telefone inválido. Digite o DDD + número (10 ou 11 dígitos).');
+      }
+      normalized = validation.normalized;
+
+      // 1. Verificar se já existe no estado local
+      const existingLocal = (Object.values(customersRef.current) as Customer[]).find(c => {
+        const cNorm = c.phoneNormalized || normalizePhone(c.phone);
+        return cNorm && cNorm === normalized;
+      }) || customersRef.current[normalized];
+
+      if (existingLocal) {
+        throw new Error(`Este número já está cadastrado para o cliente ${existingLocal.name || 'outro cliente'}.`);
+      }
     }
 
-    const normalized = validation.normalized;
-
-    // 1. Verificar se já existe no estado local
-    const existingLocal = (Object.values(customersRef.current) as Customer[]).find(c => {
-      const cNorm = c.phoneNormalized || normalizePhone(c.phone);
-      return cNorm === normalized;
-    }) || customersRef.current[normalized];
-
-    if (existingLocal) {
-      throw new Error(`Este número já está cadastrado para o cliente ${existingLocal.name || 'outro cliente'}.`);
-    }
-
-    // 2. Verificar se já existe no Supabase para esta barbearia
+    // 2. Verificar se já existe no Supabase para esta barbearia e salvar
     let savedCustomer: any = null;
     const targetBarbershopId = activeBarbershopId || activeTenant?.id;
     if (targetBarbershopId) {
-      const existingDb = await supabaseService.checkDuplicateCustomer(customer.phone, targetBarbershopId);
-      if (existingDb) {
-        throw new Error(`Este número já está cadastrado para o cliente ${existingDb.name || 'outro cliente'}.`);
+      if (normalized) {
+        const existingDb = await supabaseService.checkDuplicateCustomer(customer.phone, targetBarbershopId);
+        if (existingDb) {
+          throw new Error(`Este número já está cadastrado para o cliente ${existingDb.name || 'outro cliente'}.`);
+        }
       }
       savedCustomer = await supabaseService.saveCustomer(customer, targetBarbershopId);
     }
 
+    const customerKey = normalized || savedCustomer?.id || customer.id || `walkin_${Date.now()}`;
     const finalCustomer: Customer = {
       ...customer,
       id: savedCustomer?.id || customer.id,
-      phone: customer.phone,
+      phone: customer.phone || '',
       phoneNormalized: normalized,
       phone_normalized: normalized
     };
 
     setCustomers(prev => ({
       ...prev,
-      [normalized]: finalCustomer
+      [customerKey]: finalCustomer
     }));
 
     return finalCustomer;
@@ -2765,9 +3114,12 @@ export const AppProvider: React.FC<{
 
       // Notifications exports
       notifications,
+      realtimeNotificationToast,
+      dismissRealtimeNotificationToast,
       addNotification,
       markNotificationAsRead,
       markAllNotificationsAsRead,
+      clearReadNotifications,
       deleteNotification,
 
       addAppointment, 

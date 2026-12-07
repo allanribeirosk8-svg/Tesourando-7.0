@@ -12,7 +12,7 @@ import { SetupWizard } from '../components/SetupWizard';
 import { LoadingScreen } from '../components/LoadingScreen';
 import { StaffConfigModal } from '../components/StaffConfigModal';
 import { WorkScheduleModal } from '../components/WorkScheduleModal';
-import { Customer, ServiceItem, Appointment, BarberProfile, Staff } from '../types';
+import { Customer, ServiceItem, Appointment, BarberProfile, Staff, AppNotification } from '../types';
 import { Link } from 'react-router-dom';
 import { motion, AnimatePresence, Reorder } from 'motion/react';
 import confetti from 'canvas-confetti';
@@ -79,7 +79,8 @@ import {
   Copy,
   Share2,
   ExternalLink,
-  Building2
+  Building2,
+  MoreVertical
 } from 'lucide-react';
 import { FaWhatsapp } from 'react-icons/fa';
 import { CaixaView } from './CaixaView';
@@ -102,6 +103,32 @@ import {
   PieChart,
   Pie
 } from 'recharts';
+
+const calculateEndTime = (startTime: string, durationMinutes: number): string => {
+  if (!startTime || !startTime.includes(':')) return '';
+  const [h, m] = startTime.split(':').map(Number);
+  if (isNaN(h) || isNaN(m)) return '';
+  const totalMins = h * 60 + m + (durationMinutes || 30);
+  const endH = Math.floor(totalMins / 60) % 24;
+  const endM = totalMins % 60;
+  return `${String(endH).padStart(2, '0')}:${String(endM).padStart(2, '0')}`;
+};
+
+const formatCompactDateLabel = (dateStr: string): string => {
+  if (!dateStr) return '';
+  const today = getTodayString();
+  const parts = dateStr.split('-');
+  if (parts.length !== 3) return dateStr;
+  const [, month, day] = parts;
+  const ddmm = `${day}/${month}`;
+  if (dateStr === today) {
+    return `Hoje, ${ddmm}`;
+  }
+  const d = new Date(dateStr + 'T12:00:00');
+  const weekdays = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+  const wd = weekdays[d.getDay()] || '';
+  return `${wd}, ${ddmm}`;
+};
 
 const useLockBodyScroll = (locked: boolean = true) => {
   useEffect(() => {
@@ -922,10 +949,15 @@ export const AdminApp: React.FC = () => {
     resetStore, 
     permissions, 
     userRole,
+    staff,
     currentStaff,
+    activeStaffProfileId,
     notifications,
+    realtimeNotificationToast,
+    dismissRealtimeNotificationToast,
     markNotificationAsRead,
     markAllNotificationsAsRead,
+    clearReadNotifications,
     deleteNotification,
     onboardingState,
     authContext,
@@ -976,6 +1008,11 @@ export const AdminApp: React.FC = () => {
     });
   }, [scrollSectionToTop]);
   const [selectedDate, setSelectedDate] = useState(getTodayString());
+  const [externalAgendaTarget, setExternalAgendaTarget] = useState<{
+    date: string;
+    staffId?: string | null;
+    timestamp: number;
+  } | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
   const [showWeeklyModal, setShowWeeklyModal] = useState(false);
@@ -989,8 +1026,49 @@ export const AdminApp: React.FC = () => {
   const [isExceptionalMode, setIsExceptionalMode] = useState(false);
   const [prefilledCustomer, setPrefilledCustomer] = useState<Customer | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [bookingToast, setBookingToast] = useState<string | null>(null);
+  const bookingToastTimerRef = useRef<number | null>(null);
   const [showSetup, setShowSetup] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(() => !localStorage.getItem('tesourando_onboarding_shown'));
+
+  const viewerStaffId = useMemo(() => {
+    const viewerUserId = session?.user?.id;
+    const matched = staff.find((s) => s.userId === viewerUserId || s.id === viewerUserId);
+    return matched?.id || currentStaff?.id || activeStaffProfileId || null;
+  }, [staff, currentStaff?.id, activeStaffProfileId, session?.user?.id]);
+
+  const handleNavigateFromNotification = useCallback(
+    (notif: AppNotification) => {
+      const rawMeta = { ...(notif.meta || {}), ...(notif.data || {}) };
+      const aptId = rawMeta.appointment_id || rawMeta.appointmentId;
+      let targetDate: string | undefined = rawMeta.date
+        ? String(rawMeta.date).substring(0, 10)
+        : undefined;
+      let targetStaffId: string | null =
+        notif.staffId || rawMeta.staff_id || rawMeta.staffId || null;
+
+      if (aptId) {
+        const matchedApt = appointments.find((a) => a.id === aptId);
+        if (!targetDate && matchedApt?.date) {
+          targetDate = matchedApt.date;
+        }
+        if (!targetStaffId && matchedApt?.staffId) {
+          targetStaffId = matchedApt.staffId;
+        }
+      }
+
+      setActiveTab('agenda');
+      if (targetDate) {
+        setSelectedDate(targetDate);
+      }
+      setExternalAgendaTarget({
+        date: targetDate || selectedDate,
+        staffId: targetStaffId,
+        timestamp: Date.now(),
+      });
+    },
+    [appointments, selectedDate, setActiveTab]
+  );
 
   // NOVO: Notificações gerenciadas de forma global pela Store
   const [panelOpen, setPanelOpen] = useState(false);
@@ -1091,14 +1169,23 @@ export const AdminApp: React.FC = () => {
     }
   };
 
-  const handleConfirmPhoto = (description: string) => {
+  const handleConfirmPhoto = async (description: string) => {
     if (tempPhoto && photoTargetPhone) {
-      updateCustomerPhoto(photoTargetPhone, tempPhoto, description);
-      setSuccessMessage('Foto adicionada ao histórico!');
-      setTimeout(() => setSuccessMessage(null), 3000);
+      const targetPhone = photoTargetPhone;
+      const photoBase64 = tempPhoto;
       setTempPhoto(null);
       setShowPhotoDescription(false);
       setPhotoTargetPhone(null);
+
+      try {
+        await updateCustomerPhoto(targetPhone, photoBase64, description);
+        setSuccessMessage('Foto adicionada ao histórico!');
+        setTimeout(() => setSuccessMessage(null), 3000);
+      } catch (err) {
+        console.error('[Agenda] Erro ao salvar foto do cliente:', err);
+        setSuccessMessage('Foto salva localmente, mas houve erro ao sincronizar.');
+        setTimeout(() => setSuccessMessage(null), 4000);
+      }
     }
   };
 
@@ -1192,8 +1279,8 @@ export const AdminApp: React.FC = () => {
     return <AuthScreen onAuthenticated={() => setIsAuthenticated(true)} initialView={authInitialView} />;
   }
 
-  // 2. Loading autenticado
-  if (isLoading) {
+  // 2. Loading autenticado (apenas no carregamento inicial quando contexto/tenant ainda não estão em memória)
+  if (isLoading && !activeTenant && !authContext && !onboardingState) {
     return <div className="fixed inset-0 bg-[#363062]" />;
   }
 
@@ -1461,6 +1548,7 @@ export const AdminApp: React.FC = () => {
               <AgendaView 
                   selectedDate={selectedDate}
                   setSelectedDate={setSelectedDate}
+                  externalAgendaTarget={externalAgendaTarget}
                   onOpenCustomer={handleNavigateToCustomer} 
                   showWeeklyModal={showWeeklyModal}
                   setShowWeeklyModal={setShowWeeklyModal}
@@ -1468,8 +1556,14 @@ export const AdminApp: React.FC = () => {
                   onAddInSlot={openAddWithSlot}
                   handleCameraClick={handleCameraClick}
                   onSuccess={(msg) => {
-                    setSuccessMessage(msg);
-                    setTimeout(() => setSuccessMessage(null), 3000);
+                    if (bookingToastTimerRef.current) {
+                      window.clearTimeout(bookingToastTimerRef.current);
+                    }
+                    const formattedMsg = msg.startsWith('✓') ? msg : `✓ ${msg}`;
+                    setBookingToast(formattedMsg);
+                    bookingToastTimerRef.current = window.setTimeout(() => {
+                      setBookingToast(null);
+                    }, 2500);
                   }}
                   onNavigateToCaixa={() => setActiveTab('caixa')}
               />
@@ -1505,6 +1599,87 @@ export const AdminApp: React.FC = () => {
           )}
         </motion.div>
       </main>
+
+      {/* Banner Toast Flutuante de Notificação em Tempo Real (4s) */}
+      <AnimatePresence>
+        {realtimeNotificationToast && (
+          <motion.div
+            key={realtimeNotificationToast.id}
+            initial={{ opacity: 0, y: -28, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -24, scale: 0.96 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            onClick={() => {
+              const toastNotif = realtimeNotificationToast;
+              dismissRealtimeNotificationToast();
+              if (!toastNotif.read) {
+                markNotificationAsRead(toastNotif.id);
+              }
+              handleNavigateFromNotification(toastNotif);
+            }}
+            className={`fixed top-3 left-1/2 -translate-x-1/2 z-[350] w-[calc(100%-1.5rem)] max-w-[420px] p-3.5 rounded-2xl border shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-xl flex items-start gap-3 cursor-pointer ${
+              realtimeNotificationToast.type === 'appointment_cancelled'
+                ? 'bg-[#0F1E35]/95 border-rose-500/45'
+                : 'bg-[#0F1E35]/95 border-[#F59E0B]/45'
+            }`}
+          >
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+                realtimeNotificationToast.type === 'appointment_cancelled'
+                  ? 'bg-rose-500/20 border-rose-500/35 text-rose-400'
+                  : 'bg-[#F59E0B]/20 border-[#F59E0B]/35 text-[#F59E0B]'
+              }`}
+            >
+              <Bell size={18} />
+            </div>
+
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-black text-white truncate">
+                  {String(realtimeNotificationToast.title || '')
+                    .replace(/^[\p{Emoji}\p{Emoji_Presentation}\uFE0F\s]+/u, '')
+                    .trim() || realtimeNotificationToast.title}
+                </p>
+                <span className="text-[10px] font-extrabold text-[#F59E0B] shrink-0">
+                  Ver na agenda →
+                </span>
+              </div>
+              <p className="text-xs text-slate-200 font-semibold leading-snug mt-0.5 line-clamp-2">
+                {realtimeNotificationToast.message}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                dismissRealtimeNotificationToast();
+              }}
+              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+              aria-label="Fechar aviso"
+            >
+              <X size={14} />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Slim Toast Pós-Agendamento (2.5s no topo, 1 linha) */}
+      <AnimatePresence>
+        {bookingToast && (
+          <motion.div
+            initial={{ opacity: 0, y: -20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -20 }}
+            transition={{ duration: 0.2, ease: 'easeOut' }}
+            className="fixed top-4 inset-x-4 z-[360] max-w-sm mx-auto pointer-events-none flex justify-center"
+          >
+            <div className="bg-emerald-500 text-slate-950 px-4 py-2.5 rounded-full shadow-[0_8px_24px_rgba(16,185,129,0.38)] border border-emerald-300/50 flex items-center gap-2 text-xs font-black tracking-tight whitespace-nowrap truncate">
+              <span>{bookingToast}</span>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Success Toast */}
       <AnimatePresence>
@@ -1546,27 +1721,33 @@ export const AdminApp: React.FC = () => {
         )}
       </AnimatePresence>
 
-      {showAddModal && (
+      {(showAddModal || reschedulingApt) && (
         <AddAppointmentModal 
-          selectedDate={prefilledSlot?.date || getTodayString()} 
-          selectedTime={prefilledSlot?.time || ''}
+          selectedDate={reschedulingApt ? reschedulingApt.date : (prefilledSlot?.date || getTodayString())} 
+          selectedTime={reschedulingApt ? reschedulingApt.time : (prefilledSlot?.time || '')}
           prefilledCustomer={prefilledCustomer}
-          isExceptional={isExceptionalMode}
+          isExceptional={reschedulingApt ? Boolean(reschedulingApt.isExceptional) : isExceptionalMode}
+          editingAppointment={reschedulingApt}
           onClose={() => { 
             setShowAddModal(false); 
+            setReschedulingApt(null);
             setPrefilledSlot(null); 
             setPrefilledCustomer(null);
             setIsExceptionalMode(false);
           }} 
-          onSuccess={() => {
-            setSuccessMessage('Agendamento realizado com sucesso!');
-            setTimeout(() => setSuccessMessage(null), 3000);
-            confetti({
-              particleCount: 100,
-              spread: 70,
-              origin: { y: 0.6 },
-              colors: ['#F99417', '#ffffff', '#3CB878']
-            });
+          onSuccess={(savedTime?: string, isEdit?: boolean) => {
+            if (bookingToastTimerRef.current) {
+              window.clearTimeout(bookingToastTimerRef.current);
+            }
+            const targetTime = savedTime || reschedulingApt?.time || prefilledSlot?.time || '';
+            if (isEdit) {
+              setBookingToast(targetTime ? `✓ Agendamento atualizado para ${targetTime}` : '✓ Agendamento atualizado com sucesso');
+            } else {
+              setBookingToast(targetTime ? `✓ Agendamento salvo para ${targetTime}` : '✓ Agendamento salvo com sucesso');
+            }
+            bookingToastTimerRef.current = window.setTimeout(() => {
+              setBookingToast(null);
+            }, 2500);
           }}
         />
       )}
@@ -1582,16 +1763,6 @@ export const AdminApp: React.FC = () => {
       {showProfileModal && (
         <ProfileModal 
           onClose={() => setShowProfileModal(false)} 
-          onSuccess={(msg) => {
-            setSuccessMessage(msg);
-            setTimeout(() => setSuccessMessage(null), 3000);
-          }}
-        />
-      )}
-      {reschedulingApt && (
-        <RescheduleModal 
-          appointment={reschedulingApt} 
-          onClose={() => setReschedulingApt(null)} 
           onSuccess={(msg) => {
             setSuccessMessage(msg);
             setTimeout(() => setSuccessMessage(null), 3000);
@@ -1694,7 +1865,12 @@ export const AdminApp: React.FC = () => {
         notifications={notifications}
         onMarkRead={markNotificationAsRead}
         onMarkAllRead={markAllNotificationsAsRead}
+        onClearRead={clearReadNotifications}
         onDelete={deleteNotification}
+        onNavigateToAppointment={handleNavigateFromNotification}
+        isOwner={userRole === 'admin_owner' || userRole === 'admin'}
+        myStaffId={viewerStaffId}
+        staffList={staff}
       />
 
       <AnimatePresence>
@@ -1726,9 +1902,141 @@ export const AdminApp: React.FC = () => {
   );
 };
 
+const CasinoRollingChar: React.FC<{
+  char: string;
+  isRolling: boolean;
+}> = ({ char, isRolling }) => {
+  const isDigit = char >= '0' && char <= '9';
+
+  if (!isDigit || !isRolling) {
+    return <span className="inline-block whitespace-pre tabular-nums">{char}</span>;
+  }
+
+  return (
+    <motion.span
+      key={char}
+      initial={{ y: '55%', opacity: 0.45 }}
+      animate={{ y: '0%', opacity: 1 }}
+      transition={{ duration: 0.08, ease: 'easeOut' }}
+      className="inline-block tabular-nums will-change-transform"
+    >
+      {char}
+    </motion.span>
+  );
+};
+
+const CasinoSlotCurrency: React.FC<{
+  value: number;
+  contextKey: string;
+  shouldAnimateRef: React.MutableRefObject<boolean>;
+  onAnimationStart?: (delta: number) => void;
+  className?: string;
+}> = ({ value, contextKey, shouldAnimateRef, onAnimationStart, className = '' }) => {
+  // O texto exibido vem EXCLUSIVAMENTE de displayValue (inicializado apenas na montagem)
+  const [displayValue, setDisplayValue] = useState<number>(() => value);
+  const [isRolling, setIsRolling] = useState<boolean>(false);
+
+  // Guarda o último valor estável renderizado na tela para partir estritamente dele no rAF
+  const prevValueRef = useRef<number>(value);
+  const prevContextRef = useRef<string>(contextKey);
+  const rafRef = useRef<number | null>(null);
+  const onAnimationStartRef = useRef(onAnimationStart);
+  onAnimationStartRef.current = onAnimationStart;
+
+  useEffect(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    // Se o usuário trocou de data, aba ou filtro de equipe, sincroniza imediatamente sem animar
+    if (prevContextRef.current !== contextKey) {
+      prevContextRef.current = contextKey;
+      prevValueRef.current = value;
+      setIsRolling(false);
+      setDisplayValue(value);
+      return;
+    }
+
+    const startVal = prevValueRef.current;
+    const targetVal = value;
+
+    if (Math.abs(targetVal - startVal) < 0.005) {
+      if (displayValue !== targetVal) {
+        setDisplayValue(targetVal);
+      }
+      setIsRolling(false);
+      return;
+    }
+
+    // Só anima estilo cassino quando o valor subiu em decorrência de concluir atendimento
+    if (targetVal > startVal && shouldAnimateRef.current) {
+      const delta = targetVal - startVal;
+      const duration = 750; // ~750ms fluido com curva easeOutExpo
+      let startTime: number | null = null;
+
+      const tick = (now: number) => {
+        if (startTime === null) {
+          startTime = now;
+          setIsRolling(true);
+          onAnimationStartRef.current?.(delta);
+        }
+
+        const elapsed = Math.max(0, now - startTime);
+        const progress = Math.min(1, elapsed / duration);
+        // Curva easeOutExpo: desaceleração progressiva sem jamais ultrapassar targetVal
+        const eased = progress === 1 ? 1 : 1 - Math.pow(2, -10 * progress);
+        const currentVal = Math.min(targetVal, Math.max(startVal, startVal + delta * eased));
+
+        if (progress < 1) {
+          prevValueRef.current = currentVal;
+          setDisplayValue(currentVal);
+          rafRef.current = requestAnimationFrame(tick);
+        } else {
+          prevValueRef.current = targetVal;
+          setDisplayValue(targetVal);
+          setIsRolling(false);
+          rafRef.current = null;
+        }
+      };
+
+      // Mantém displayValue congelado em startVal até o 1º frame do requestAnimationFrame
+      rafRef.current = requestAnimationFrame(tick);
+
+      return () => {
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+      };
+    }
+
+    // Mudança que não veio de conclusão de atendimento (ex: estorno ou carga inicial do banco)
+    prevValueRef.current = targetVal;
+    setIsRolling(false);
+    setDisplayValue(targetVal);
+  }, [value, contextKey, shouldAnimateRef]);
+
+  // Renderiza EXCLUSIVAMENTE a partir de displayValue (nunca da prop value diretamente)
+  const formattedDisplay = useMemo(() => formatCurrency(displayValue), [displayValue]);
+
+  return (
+    <motion.span
+      animate={isRolling ? { scale: [1, 1.07, 1] } : { scale: 1 }}
+      transition={{ duration: 0.75, ease: 'easeOut' }}
+      className={`inline-flex items-baseline origin-left tabular-nums overflow-hidden ${className}`}
+    >
+      {formattedDisplay.split('').map((char, idx) => (
+        <CasinoRollingChar key={idx} char={char} isRolling={isRolling} />
+      ))}
+    </motion.span>
+  );
+};
+
 const AgendaView: React.FC<{ 
     selectedDate: string;
     setSelectedDate: (date: string) => void;
+    externalAgendaTarget?: { date: string; staffId?: string | null; timestamp: number } | null;
     onOpenCustomer: (phone: string) => void; 
     showWeeklyModal: boolean; 
     setShowWeeklyModal: (show: boolean) => void; 
@@ -1737,7 +2045,7 @@ const AgendaView: React.FC<{
     handleCameraClick: (phone: string) => void;
     onSuccess?: (msg: string) => void;
     onNavigateToCaixa?: () => void;
-}> = ({ selectedDate, setSelectedDate, onOpenCustomer, showWeeklyModal, setShowWeeklyModal, onReschedule, onAddInSlot, handleCameraClick, onSuccess, onNavigateToCaixa }) => {
+}> = ({ selectedDate, setSelectedDate, externalAgendaTarget, onOpenCustomer, showWeeklyModal, setShowWeeklyModal, onReschedule, onAddInSlot, handleCameraClick, onSuccess, onNavigateToCaixa }) => {
   const { appointments, finishAppointment, revertAppointment, deleteAppointment, blockedSlots, unblockedSlots, toggleSlotAvailability, toggleSlotUnblock, weeklySchedule, markNoShow, toggleWeeklyBreak, fetchAppointmentsByDate, staff, currentStaff, selectedStaffId, setSelectedStaffId, barberProfile, activeTenant, session, userRole } = useStore();
   const [isAgendaSwitching, setIsAgendaSwitching] = useState(false);
   
@@ -1748,6 +2056,27 @@ const AgendaView: React.FC<{
   const [showTeamDropdown, setShowTeamDropdown] = useState(false);
   const isTeamMode = agendaContext === 'team';
   const prevAgendaKeyRef = useRef(`${selectedDate}|${agendaContext}|${teamFilter}`);
+
+  // Deep linking: quando uma notificação é clicada para ver um agendamento na Agenda
+  useEffect(() => {
+    if (!externalAgendaTarget) return;
+    const isOwner = userRole === 'admin_owner' || userRole === 'admin';
+    if (!isOwner) return;
+
+    const viewerUserId = session?.user?.id;
+    const viewerStaff =
+      staff.find((s) => s.userId === viewerUserId || s.id === viewerUserId) || currentStaff;
+    const myStaffId = viewerStaff?.id;
+
+    if (externalAgendaTarget.staffId) {
+      if (myStaffId && externalAgendaTarget.staffId === myStaffId) {
+        setAgendaContext('mine');
+      } else {
+        setAgendaContext('team');
+        setTeamFilter(externalAgendaTarget.staffId);
+      }
+    }
+  }, [externalAgendaTarget, userRole, staff, currentStaff, session?.user?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1780,6 +2109,8 @@ const AgendaView: React.FC<{
   const [activeFinishMenu, setActiveFinishMenu] = useState<string | null>(null);
   const [activeRevertMenu, setActiveRevertMenu] = useState<string | null>(null);
   const [activeUnlockMenu, setActiveUnlockMenu] = useState<string | null>(null);
+  const [activeMoreMenuAptId, setActiveMoreMenuAptId] = useState<string | null>(null);
+  const [moreMenuConfirmAction, setMoreMenuConfirmAction] = useState<'noshow' | 'cancel' | null>(null);
   const [expandedCompletedId, setExpandedCompletedId] = useState<string | null>(null);
   const [finishingId, setFinishingId] = useState<string | null>(null);
   const [weeklyUnlockSlot, setWeeklyUnlockSlot] = useState<string | null>(null);
@@ -2041,20 +2372,74 @@ const AgendaView: React.FC<{
     };
   }, [activeSlotMenu, activeCancelMenu, activeNoShowMenu, activeFinishMenu, activeRevertMenu, activeUnlockMenu, closeAllMenus]);
 
+  const [casinoSpinState, setCasinoSpinState] = useState<{
+    key: number;
+    addedPrice: number;
+    active: boolean;
+  }>({
+    key: 0,
+    addedPrice: 0,
+    active: false,
+  });
+  const casinoTimerRef = useRef<number | null>(null);
+  const shouldAnimateCasinoRef = useRef<boolean>(false);
+  const casinoTriggeredForFinishRef = useRef<boolean>(false);
+  const pendingAddedPriceRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (casinoTimerRef.current) {
+        window.clearTimeout(casinoTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerCasinoJackpotOnRafStart = useCallback((delta: number) => {
+    if (casinoTriggeredForFinishRef.current) return;
+    casinoTriggeredForFinishRef.current = true;
+
+    const effectiveAdded = pendingAddedPriceRef.current > 0 ? pendingAddedPriceRef.current : delta;
+    if (casinoTimerRef.current) {
+      window.clearTimeout(casinoTimerRef.current);
+    }
+    const spinId = Date.now();
+    setCasinoSpinState({
+      key: spinId,
+      addedPrice: effectiveAdded,
+      active: true,
+    });
+    casinoTimerRef.current = window.setTimeout(() => {
+      shouldAnimateCasinoRef.current = false;
+      setCasinoSpinState((prev) => (prev.key === spinId ? { ...prev, active: false } : prev));
+    }, 1250);
+
+    // Dispara confetes sincronizado exatamente com o 1º frame do requestAnimationFrame
+    confetti({
+      particleCount: 100,
+      spread: 70,
+      origin: { y: 0.7 },
+      colors: ['#F99417', '#3CB878', '#ffffff'],
+      zIndex: 100,
+    });
+  }, []);
+
   const handleFinish = async (id: string) => {
+    const targetApt = appointments.find((a) => a.id === id);
+    const addedPrice = Number(targetApt?.price || 0);
+
+    shouldAnimateCasinoRef.current = true;
+    casinoTriggeredForFinishRef.current = false;
+    pendingAddedPriceRef.current = addedPrice;
+
     setFinishingId(id);
     try {
       await finishAppointment(id);
-
-      // Trigger confetti somente após confirmação do backend
-      confetti({
-        particleCount: 100,
-        spread: 70,
-        origin: { y: 0.7 },
-        colors: ['#F99417', '#3CB878', '#ffffff'],
-        zIndex: 100
-      });
+      // Caso o atendimento tenha valor R$ 0,00 (sem delta numérico), ainda dispara os confetes após confirmar
+      if (!casinoTriggeredForFinishRef.current && addedPrice <= 0) {
+        triggerCasinoJackpotOnRafStart(0);
+      }
     } catch (err: any) {
+      shouldAnimateCasinoRef.current = false;
       console.error("[handleFinish] Erro ao finalizar atendimento no servidor:", err);
       alert(err?.message || "Erro ao finalizar atendimento no servidor.");
     } finally {
@@ -2492,8 +2877,12 @@ const AgendaView: React.FC<{
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.96, y: 6 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            transition={{ delay: 0.05, duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            animate={
+              casinoSpinState.active
+                ? { opacity: 1, scale: [1, 1.035, 0.99, 1.015, 1], y: 0 }
+                : { opacity: 1, scale: 1, y: 0 }
+            }
+            transition={{ duration: casinoSpinState.active ? 0.85 : 0.22, ease: [0.22, 1, 0.36, 1] }}
             className="h-full flex flex-col"
           >
             <button 
@@ -2502,8 +2891,26 @@ const AgendaView: React.FC<{
                 isTeamMode 
                   ? 'bg-[#8B7CFF] shadow-[0_4px_14px_rgba(139,124,255,0.28)]' 
                   : 'bg-[#F99417] shadow-[0_4px_12px_rgba(0,0,0,0.18)]'
-              } relative overflow-hidden group text-left active:scale-[0.97] transition-transform duration-200`}
+              } ${
+                casinoSpinState.active
+                  ? 'ring-2 ring-yellow-300 shadow-[0_0_24px_rgba(250,204,21,0.75)]'
+                  : ''
+              } relative overflow-hidden group text-left active:scale-[0.97] transition-all duration-200`}
             >
+              {/* Feixe de luz Jackpot estilo Cassino */}
+              <AnimatePresence>
+                {casinoSpinState.active && (
+                  <motion.div
+                    key={`shimmer-day-${casinoSpinState.key}`}
+                    initial={{ x: '-130%', opacity: 0.95 }}
+                    animate={{ x: '220%', opacity: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.95, ease: 'easeInOut' }}
+                    className="absolute inset-y-0 w-20 bg-gradient-to-r from-transparent via-white/45 to-transparent -skew-x-12 pointer-events-none z-20"
+                  />
+                )}
+              </AnimatePresence>
+
               {/* Decoração — círculo translúcido sutil */}
               <div className="absolute -right-6 -top-6 w-24 h-24 rounded-full pointer-events-none"
                  style={{ background: 'radial-gradient(circle, rgba(255,255,255,0.14) 0%, transparent 70%)' }}
@@ -2514,16 +2921,44 @@ const AgendaView: React.FC<{
                 <span className="text-[10px] font-bold text-white/80 uppercase tracking-[1px] leading-none truncate">
                   {stats.dayLabel}
                 </span>
-                <span className="text-[10px] font-bold text-white/95 bg-black/15 px-1.5 py-0.5 rounded-md leading-none shrink-0">
+                <motion.span
+                  key={`day-count-${casinoSpinState.key}`}
+                  initial={{ scale: 1 }}
+                  animate={casinoSpinState.active ? { scale: [1, 1.28, 0.95, 1] } : { scale: 1 }}
+                  transition={{ duration: 0.55 }}
+                  className="text-[10px] font-bold text-white/95 bg-black/15 px-1.5 py-0.5 rounded-md leading-none shrink-0"
+                >
                   {stats.dayCount} atend.
-                </span>
+                </motion.span>
               </div>
 
-              {/* Linha 2 (Base): Valor principal */}
-              <div className="relative z-10 mt-1">
-                <span className="text-lg font-extrabold text-white leading-tight block">
-                  {formatCurrency(stats.dayRevenue)}
-                </span>
+              {/* Linha 2 (Base): Valor principal com rolo estilo Cassino */}
+              <div className="relative z-10 mt-1 flex items-baseline">
+                <CasinoSlotCurrency
+                  value={stats.dayRevenue}
+                  contextKey={`${selectedDate}|${agendaContext}|${teamFilter}`}
+                  shouldAnimateRef={shouldAnimateCasinoRef}
+                  onAnimationStart={triggerCasinoJackpotOnRafStart}
+                  className={`text-lg font-extrabold leading-tight ${
+                    casinoSpinState.active
+                      ? 'text-yellow-100 drop-shadow-[0_0_10px_rgba(255,255,255,0.75)]'
+                      : 'text-white'
+                  }`}
+                />
+                <AnimatePresence>
+                  {casinoSpinState.active && casinoSpinState.addedPrice > 0 && (
+                    <motion.span
+                      key={`delta-day-${casinoSpinState.key}`}
+                      initial={{ opacity: 0, y: 6, scale: 0.75 }}
+                      animate={{ opacity: [0, 1, 1, 0], y: [6, 0, -2, -6], scale: [0.75, 1.05, 1, 0.92] }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 1.35, times: [0, 0.18, 0.78, 1], ease: 'easeOut' }}
+                      className="ml-1.5 text-[10px] font-black text-[#0F1E35] bg-yellow-300 px-1.5 py-0.5 rounded-full shadow-md whitespace-nowrap pointer-events-none z-20 shrink-0"
+                    >
+                      +{formatCurrency(casinoSpinState.addedPrice)}
+                    </motion.span>
+                  )}
+                </AnimatePresence>
               </div>
               <DollarSign size={36} className="text-white/10 absolute right-2 bottom-1 pointer-events-none transition-transform group-hover:scale-110 duration-500" />
             </button>
@@ -2531,29 +2966,79 @@ const AgendaView: React.FC<{
 
           <motion.div
             initial={{ opacity: 0, scale: 0.96, y: 6 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            transition={{ delay: 0.05, duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            animate={
+              casinoSpinState.active
+                ? { opacity: 1, scale: [1, 1.035, 0.99, 1.015, 1], y: 0 }
+                : { opacity: 1, scale: 1, y: 0 }
+            }
+            transition={{ duration: casinoSpinState.active ? 0.9 : 0.22, ease: [0.22, 1, 0.36, 1] }}
             className="h-full flex flex-col"
           >
             <button 
               onClick={onNavigateToCaixa}
-              className="w-full h-full bg-white/[0.08] rounded-2xl p-3 flex flex-col justify-between shadow-[0_4px_12px_rgba(0,0,0,0.18)] border border-white/5 relative overflow-hidden group text-left active:scale-[0.97] transition-transform duration-200"
+              className={`w-full h-full bg-white/[0.08] rounded-2xl p-3 flex flex-col justify-between shadow-[0_4px_12px_rgba(0,0,0,0.18)] border ${
+                casinoSpinState.active
+                  ? 'border-emerald-400/70 ring-2 ring-emerald-400/60 shadow-[0_0_24px_rgba(16,185,129,0.45)] bg-emerald-500/15'
+                  : 'border-white/5'
+              } relative overflow-hidden group text-left active:scale-[0.97] transition-all duration-200`}
             >
+              {/* Feixe de luz Jackpot estilo Cassino */}
+              <AnimatePresence>
+                {casinoSpinState.active && (
+                  <motion.div
+                    key={`shimmer-week-${casinoSpinState.key}`}
+                    initial={{ x: '-130%', opacity: 0.9 }}
+                    animate={{ x: '220%', opacity: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 1.0, delay: 0.06, ease: 'easeInOut' }}
+                    className="absolute inset-y-0 w-20 bg-gradient-to-r from-transparent via-emerald-300/35 to-transparent -skew-x-12 pointer-events-none z-20"
+                  />
+                )}
+              </AnimatePresence>
+
               {/* Linha 1 (Topo): Label à esquerda + Badge discreto de atendimentos à direita */}
               <div className="flex items-center justify-between gap-1 w-full relative z-10">
                 <span className="text-[10px] font-bold text-white/70 uppercase tracking-tight whitespace-nowrap leading-none">
                   {stats.weekLabel}
                 </span>
-                <span className="text-[10px] font-bold text-white/80 bg-white/10 px-1.5 py-0.5 rounded-md leading-none shrink-0">
+                <motion.span
+                  key={`week-count-${casinoSpinState.key}`}
+                  initial={{ scale: 1 }}
+                  animate={casinoSpinState.active ? { scale: [1, 1.28, 0.95, 1] } : { scale: 1 }}
+                  transition={{ duration: 0.55, delay: 0.05 }}
+                  className="text-[10px] font-bold text-white/80 bg-white/10 px-1.5 py-0.5 rounded-md leading-none shrink-0"
+                >
                   {stats.weekCount} atend.
-                </span>
+                </motion.span>
               </div>
 
-              {/* Linha 2 (Base): Valor principal */}
-              <div className="relative z-10 mt-1">
-                <span className="text-lg font-extrabold text-[#FFFFFF] leading-tight block">
-                  {formatCurrency(stats.weekRevenue)}
-                </span>
+              {/* Linha 2 (Base): Valor principal com rolo estilo Cassino */}
+              <div className="relative z-10 mt-1 flex items-baseline">
+                <CasinoSlotCurrency
+                  value={stats.weekRevenue}
+                  contextKey={`${selectedDate}|${agendaContext}|${teamFilter}`}
+                  shouldAnimateRef={shouldAnimateCasinoRef}
+                  onAnimationStart={triggerCasinoJackpotOnRafStart}
+                  className={`text-lg font-extrabold leading-tight ${
+                    casinoSpinState.active
+                      ? 'text-emerald-300 drop-shadow-[0_0_10px_rgba(52,211,153,0.65)]'
+                      : 'text-[#FFFFFF]'
+                  }`}
+                />
+                <AnimatePresence>
+                  {casinoSpinState.active && casinoSpinState.addedPrice > 0 && (
+                    <motion.span
+                      key={`delta-week-${casinoSpinState.key}`}
+                      initial={{ opacity: 0, y: 6, scale: 0.75 }}
+                      animate={{ opacity: [0, 1, 1, 0], y: [6, 0, -2, -6], scale: [0.75, 1.05, 1, 0.92] }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 1.35, delay: 0.05, times: [0, 0.18, 0.78, 1], ease: 'easeOut' }}
+                      className="ml-1.5 text-[10px] font-black text-[#0F1E35] bg-emerald-400 px-1.5 py-0.5 rounded-full shadow-md whitespace-nowrap pointer-events-none z-20 shrink-0"
+                    >
+                      +{formatCurrency(casinoSpinState.addedPrice)}
+                    </motion.span>
+                  )}
+                </AnimatePresence>
               </div>
               <DollarSign size={36} className="text-secondary/5 absolute right-2 bottom-1 pointer-events-none transition-transform group-hover:scale-110 duration-500" />
             </button>
@@ -2832,23 +3317,9 @@ const AgendaView: React.FC<{
                     if (activeFilter === 'agendados' && !apt) return null;
                     if (activeFilter === 'livres' && (apt || isBlocked)) return null;
                     
-                    // If it's occupied by a duration but not the start slot
+                    // Skip visual continuation blocks for multi-slot appointments (duration is absorbed in the main card)
                     if (apt && !isStartSlot) {
-                        return (
-                            <div key={slot} className="bg-primary/40  p-3 rounded-2xl flex items-center gap-4 opacity-50 pointer-events-none min-h-[44px]">
-                                <div className="text-lg font-black text-title  w-14 shrink-0">{slot}</div>
-                                <div className="flex-1 min-w-0 flex items-center gap-1.5 text-xs text-title  truncate">
-                                    <span className="font-semibold flex items-center gap-1 shrink-0">
-                                        <Lock size={14} />
-                                        Ocupado
-                                    </span>
-                                    <span className="text-title ">|</span>
-                                    <span className="font-normal truncate">
-                                        {apt.service} de {capitalizeName(apt.clientName)}
-                                    </span>
-                                </div>
-                            </div>
-                        );
+                        return null;
                     }
 
                     const isActuallyCompleted = apt?.status === 'completed';
@@ -2982,139 +3453,105 @@ const AgendaView: React.FC<{
                         );
                     }
 
+                    const aptDuration = apt.duration || 30;
+                    const aptEndTime = calculateEndTime(apt.time, aptDuration);
+                    const cleanPhoneDigits = (apt.phone || '').replace(/\D/g, '');
+                    const hasValidWhatsapp = cleanPhoneDigits.length >= 10;
+                    const whatsappHref = hasValidWhatsapp
+                      ? `https://api.whatsapp.com/send?phone=${cleanPhoneDigits.startsWith('55') && cleanPhoneDigits.length >= 12 ? cleanPhoneDigits : `55${cleanPhoneDigits}`}`
+                      : '';
+                    const cleanObs = apt.observation ? apt.observation.replace('[EXCEPCIONAL]', '').trim() : '';
+
                     return (
                         <div 
                             key={apt.id} 
+                            onClick={() => {
+                                closeAllMenus();
+                                setActiveMoreMenuAptId(apt.id);
+                                setMoreMenuConfirmAction(null);
+                            }}
                             style={{ backgroundColor: '#2D2856' }}
-                            className={`relative rounded-2xl shadow-[0_3px_12px_rgba(0,0,0,0.35)] min-h-[44px] overflow-hidden flex bg-surface
-                                ${isActuallyCompleted ? 'border-l-4 border-l-green-500 opacity-75' : isNoShow ? 'border-l-4 border-l-amber-400 opacity-65' : 'border-l-4 border-l-secondary'}`}
+                            className={`relative rounded-2xl shadow-[0_4px_14px_rgba(0,0,0,0.38)] min-h-[72px] overflow-hidden flex items-center justify-between px-3.5 py-3 gap-2.5 bg-surface cursor-pointer transition-all active:scale-[0.99] border border-white/5
+                                ${isActuallyCompleted ? 'border-l-4 border-l-emerald-500 opacity-80' : isNoShow ? 'border-l-4 border-l-amber-400 opacity-70' : 'border-l-4 border-l-[#F59E0B]'}`}
                         >
-                            <div className="flex-1 min-w-0">
-                                {/* Header do Card */}
-                                <div className="px-4 py-3 flex items-start justify-between border-b border-white/5">
-                                    <div className="flex gap-4 min-w-0">
-                                        <div className={`text-base font-bold shrink-0 mt-1 ${isActuallyCompleted ? 'text-green-300' : isNoShow ? 'text-amber-300' : 'text-white'}`}>
-                                            {apt.time}
-                                        </div>
-                                        <div className="flex flex-col gap-1.5 min-w-0">
-                                            <div className="flex items-center gap-2">
-                                                <span className={`text-base font-bold truncate tracking-tight ${isActuallyCompleted ? 'text-green-300 opacity-70' : isNoShow ? 'text-amber-300 opacity-70' : 'text-white'}`}>
-                                                    {capitalizeName(apt.clientName)}
-                                                </span>
-                                                {isNoShow && (
-                                                    <span className="bg-amber-500/20 text-amber-300 text-[8px] font-black px-1.5 py-0.5 rounded-full uppercase tracking-widest shrink-0">FALTA</span>
-                                                )}
-                                            </div>
-                                            <div className="flex flex-col gap-1.5">
-                                                <span className={`text-xs font-bold uppercase tracking-wide flex items-center gap-1.5 flex-wrap ${isActuallyCompleted ? 'text-green-400/70' : isNoShow ? 'text-amber-400/70' : 'text-secondary'}`}>
-                                                    {isActuallyCompleted ? 'Atendimento Finalizado ✨' : isNoShow ? 'Falta Registrada' : (() => {
-                                                        const numServices = apt.service.split(',').length;
-                                                        const serviceLabel = numServices > 1 ? `${numServices} serviços` : apt.service;
-                                                        return (
-                                                            <>
-                                                                <span>{serviceLabel}</span>
-                                                                <span className="text-[11px] font-medium text-emerald-500 normal-case tracking-normal">
-                                                                    · {formatCurrency(apt.price || 0)}
-                                                                </span>
-                                                            </>
-                                                        );
-                                                    })()}
-                                                </span>
-                                                {apt.observation?.includes('[EXCEPCIONAL]') && (
-                                                    <div className="inline-flex items-center gap-1 bg-amber-100 text-amber-700 text-[10px] font-black px-2 py-0.5 rounded-full w-fit shrink-0">
-                                                        <Zap size={10} className="fill-amber-700" />
-                                                        <span>EXCEPCIONAL</span>
-                                                    </div>
-                                                )}
-                                                {apt.observation && (() => {
-                                                    const cleanObs = apt.observation.replace('[EXCEPCIONAL]', '').trim();
-                                                    if (!cleanObs) return null;
-                                                    return (
-                                                        <p className={`text-[10px] italic leading-tight ${isActuallyCompleted ? 'text-green-300/40 line-through' : isNoShow ? 'text-amber-300/40 line-through' : 'text-title'}`}>
-                                                            Obs: {cleanObs}
-                                                        </p>
-                                                    );
-                                                })()}
-                                            </div>
-                                        </div>
-                                    </div>
+                            {/* Esquerda: Horário + Duração + Cliente + Serviço/Preço */}
+                            <div className="flex-1 min-w-0 flex flex-col gap-1">
+                                {/* Linha 1: Horário inicial em destaque + janela de término/duração sutil */}
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    <span className={`text-base font-black tracking-tight leading-none ${isActuallyCompleted ? 'text-emerald-300' : isNoShow ? 'text-amber-300' : 'text-white'}`}>
+                                        {apt.time}
+                                    </span>
+                                    <span className="text-[11px] font-semibold text-slate-300 bg-white/10 border border-white/10 px-2 py-0.5 rounded-md whitespace-nowrap leading-none">
+                                        até {aptEndTime} • {aptDuration} min
+                                    </span>
+                                    {isNoShow && (
+                                        <span className="bg-amber-500/20 text-amber-300 text-[9px] font-black px-1.5 py-0.5 rounded-md uppercase tracking-wider shrink-0">
+                                            FALTA
+                                        </span>
+                                    )}
+                                    {apt.observation?.includes('[EXCEPCIONAL]') && (
+                                        <span className="inline-flex items-center gap-0.5 bg-amber-400/20 text-amber-300 border border-amber-400/30 text-[9px] font-black px-1.5 py-0.5 rounded-md shrink-0">
+                                            <Zap size={9} className="fill-amber-300" />
+                                            EXCEPCIONAL
+                                        </span>
+                                    )}
                                 </div>
 
-                            {/* Rodapé - Barra de Ferramentas */}
-                            <div className="px-4 pt-0.5 pb-2 mt-0 flex items-center justify-between bg-transparent">
-                                <div className="flex items-center gap-4">
-                                    <div className="flex flex-col items-center gap-1 w-[40px] h-[47px]">
-                                        <button 
-                                            type="button"
-                                            disabled={isNoShow}
-                                            onClick={(e) => { e.stopPropagation(); handleCameraClick(apt.phone); }}
-                                            className={`w-10 h-10 flex items-center justify-center transition-colors rounded-xl ${isNoShow ? 'text-muted opacity-30 cursor-not-allowed' : 'text-violet-400 hover:bg-violet-400/15'}`}
-                                        >
-                                            <Camera size={18} />
-                                        </button>
-                                        <span className="text-[10px] text-title">Foto</span>
-                                    </div>
-
-                                    <div className="flex flex-col items-center gap-1 w-[40px] h-[47px]">
-                                        <button 
-                                            type="button"
-                                            onClick={(e) => { e.stopPropagation(); onOpenCustomer(apt.phone); }}
-                                            className="w-10 h-10 flex items-center justify-center rounded-xl transition-colors text-sky-400 hover:bg-sky-400/15"
-                                        >
-                                            <User size={18} />
-                                        </button>
-                                        <span className="text-[10px] text-title">Cliente</span>
-                                    </div>
-
-                                    <div className="flex flex-col items-center gap-1 w-[40px] h-[47px]">
-                                        <button 
-                                            type="button"
-                                            disabled={isActuallyCompleted || isNoShow}
-                                            onClick={(e) => { e.stopPropagation(); onReschedule(apt); }}
-                                            className={`w-10 h-10 flex items-center justify-center transition-colors rounded-xl ${isActuallyCompleted || isNoShow ? 'text-muted opacity-30 cursor-not-allowed' : 'text-emerald-400 hover:bg-emerald-400/15'}`}
-                                        >
-                                            <Edit3 size={18} />
-                                        </button>
-                                        <span className="text-[10px] text-title">Editar</span>
-                                    </div>
-
-                                    <div className="flex flex-col items-center gap-1 w-[40px] h-[47px]">
-                                        <button 
-                                            type="button"
-                                            disabled={isActuallyCompleted || isNoShow}
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                const next = isNoShowOpen ? null : apt.id;
-                                                closeAllMenus();
-                                                setActiveNoShowMenu(next);
-                                            }}
-                                            className={`menu-trigger w-10 h-10 flex items-center justify-center transition-colors rounded-xl ${isActuallyCompleted || isNoShow ? 'text-muted opacity-30 cursor-not-allowed' : 'text-red-400 hover:bg-red-400/15'}`}
-                                        >
-                                            <ThumbsDown size={18} />
-                                        </button>
-                                        <span className="text-[10px] text-title">Falta</span>
-                                    </div>
+                                {/* Linha 2: Nome do Cliente */}
+                                <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+                                    <span className={`text-[15px] font-bold truncate tracking-tight leading-snug ${isActuallyCompleted ? 'text-emerald-200/80' : isNoShow ? 'text-amber-200/80' : 'text-white'}`}>
+                                        {capitalizeName(apt.clientName)}
+                                    </span>
                                 </div>
+
+                                {/* Linha 3: Serviço + Preço em Alto Contraste (WCAG AA) */}
+                                <div className="flex items-center gap-1.5 flex-wrap text-xs leading-snug">
+                                    {isActuallyCompleted ? (
+                                        <span className="font-bold text-emerald-400">Atendimento Finalizado ✨</span>
+                                    ) : isNoShow ? (
+                                        <span className="font-bold text-amber-400">Falta Registrada</span>
+                                    ) : (
+                                        <>
+                                            <span className="font-semibold text-slate-200 truncate max-w-[165px]">
+                                                {apt.service}
+                                            </span>
+                                            <span className="text-white/30">•</span>
+                                            <span className="text-emerald-400 font-bold whitespace-nowrap">
+                                                {formatCurrency(apt.price || 0)}
+                                            </span>
+                                        </>
+                                    )}
+                                </div>
+
+                                {cleanObs && (
+                                    <p className={`text-[11px] italic truncate mt-0.5 ${isActuallyCompleted ? 'text-emerald-300/40 line-through' : isNoShow ? 'text-amber-300/40 line-through' : 'text-slate-300/85'}`}>
+                                        Obs: {cleanObs}
+                                    </p>
+                                )}
                             </div>
-                        </div>
 
-                        {/* Botões de Ação Laterais */}
-                            <div className="w-14 flex flex-col items-center justify-center gap-4 border-l border-white/5 bg-white/5 shrink-0">
-                                <button 
-                                    type="button"
-                                    disabled={isActuallyCompleted || isNoShow}
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        const next = isCancelOpen ? null : apt.id;
-                                        closeAllMenus();
-                                        setActiveCancelMenu(next);
-                                    }}
-                                    className={`menu-trigger w-8 h-8 rounded-full flex items-center justify-center transition-colors shrink-0 ${isActuallyCompleted || isNoShow ? 'text-muted opacity-20 cursor-not-allowed' : 'text-red-400 hover:bg-red-400/15'}`}
-                                    title="Cancelar"
-                                >
-                                    <Trash2 size={16} />
-                                </button>
-                                <button 
+                            {/* Direita: Apenas 3 controles ergonômicos amplos (40x40px / w-10 h-10) */}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                                {/* 1. Botão WhatsApp (se tiver telefone válido) */}
+                                {hasValidWhatsapp && (
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            window.open(whatsappHref, '_blank', 'noopener,noreferrer');
+                                        }}
+                                        className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 hover:bg-emerald-500/25 active:scale-95 flex items-center justify-center transition-all shrink-0"
+                                        title="Conversar no WhatsApp"
+                                        aria-label="Conversar no WhatsApp"
+                                    >
+                                        <span className="flex items-center justify-center">
+                                            <FaWhatsapp size={18} />
+                                        </span>
+                                    </button>
+                                )}
+
+                                {/* 2. Botão Principal Concluir (✓) */}
+                                <button
                                     type="button"
                                     disabled={isFinishing}
                                     onClick={(e) => {
@@ -3129,96 +3566,54 @@ const AgendaView: React.FC<{
                                             setActiveFinishMenu(next);
                                         }
                                     }}
-                                    className={`menu-trigger w-8 h-8 rounded-full flex items-center justify-center transition-colors shrink-0 ${isActuallyCompleted ? 'bg-green-400/15 text-green-300 border border-green-400/25 hover:bg-green-400/25' : isNoShow ? 'bg-amber-400/15 text-amber-300 border border-amber-400/25 hover:bg-amber-400/25' : 'bg-secondary text-white shadow-md shadow-secondary/30'}`}
-                                    title={(isActuallyCompleted || isNoShow) ? "Retornar atendimento" : "Confirmar"}
+                                    className={`menu-trigger w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 active:scale-95 ${
+                                        isActuallyCompleted
+                                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 hover:bg-emerald-500/30'
+                                            : isNoShow
+                                            ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30 hover:bg-amber-500/30'
+                                            : 'bg-[#F59E0B] hover:bg-amber-400 text-slate-950 font-black shadow-md shadow-amber-500/25'
+                                    }`}
+                                    title={(isActuallyCompleted || isNoShow) ? 'Retornar atendimento' : 'Concluir atendimento'}
+                                    aria-label={(isActuallyCompleted || isNoShow) ? 'Retornar atendimento' : 'Concluir atendimento'}
                                 >
-                                    {(isActuallyCompleted || isNoShow) ? <RotateCcw size={16} /> : <Check size={16} />}
+                                    {(isActuallyCompleted || isNoShow) ? <RotateCcw size={18} /> : <Check size={20} strokeWidth={3} />}
+                                </button>
+
+                                {/* 3. Botão Mais Opções (⋮) */}
+                                <button
+                                    type="button"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        closeAllMenus();
+                                        setActiveMoreMenuAptId(apt.id);
+                                        setMoreMenuConfirmAction(null);
+                                    }}
+                                    className="w-10 h-10 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-slate-200 active:scale-95 flex items-center justify-center transition-all shrink-0"
+                                    title="Mais opções"
+                                    aria-label="Mais opções"
+                                >
+                                    <MoreVertical size={18} />
                                 </button>
                             </div>
 
-                            {/* Menu de Cancelamento */}
-                            <div 
-                                aria-hidden={!isCancelOpen}
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ backgroundColor: '#2D2856' }}
-                                className={`menu-container absolute inset-0 bg-surface rounded-2xl flex items-center justify-center gap-3 px-3 shadow-lg transition-opacity duration-150 ease-out ${
-                                    isCancelOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
-                                }`}
-                            >
-                                <p className="text-white text-[9px] font-black uppercase tracking-widest flex-1">Deseja cancelar?</p>
-                                <div className="flex gap-2">
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => { 
-                                            e.stopPropagation();
-                                            setActiveCancelMenu(null); 
-                                            deleteAppointment(apt.id); 
-                                            onSuccess?.('Agendamento excluído com sucesso!');
-                                        }}
-                                        className="h-8 px-4 bg-red-600 hover:bg-red-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg transition-colors cursor-pointer"
-                                    >
-                                        Sim
-                                    </button>
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            setActiveCancelMenu(null);
-                                        }}
-                                        className="h-8 px-4 bg-primary hover:bg-primary/80 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-colors cursor-pointer"
-                                    >
-                                        Não
-                                    </button>
-                                </div>
-                            </div>
-
-                            {/* Menu de Não Compareceu */}
-                            <div 
-                                aria-hidden={!isNoShowOpen}
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ backgroundColor: '#2D2856' }}
-                                className={`menu-container absolute inset-0 bg-surface rounded-2xl flex items-center justify-center gap-3 px-3 shadow-lg transition-opacity duration-150 ease-out ${
-                                    isNoShowOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
-                                }`}
-                            >
-                                <p className="text-white text-[9px] font-black uppercase tracking-widest flex-1">Confirmar falta?</p>
-                                <div className="flex gap-2">
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => { 
-                                            e.stopPropagation();
-                                            setActiveNoShowMenu(null); 
-                                            markNoShow(apt.id); 
-                                            onSuccess?.('Falta registrada com sucesso!');
-                                        }}
-                                        className="h-8 px-4 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg transition-colors cursor-pointer"
-                                    >
-                                        Sim
-                                    </button>
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            setActiveNoShowMenu(null);
-                                        }}
-                                        className="h-8 px-4 bg-primary hover:bg-primary/80 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-colors cursor-pointer"
-                                    >
-                                        Não
-                                    </button>
-                                </div>
-                            </div>
-
-                            {/* Menu de Conclusão */}
+                            {/* Confirmação Inline de Conclusão (SIM / NÃO) */}
                             <div 
                                 aria-hidden={!isFinishOpen}
                                 onClick={(e) => e.stopPropagation()}
-                                style={{ backgroundColor: '#2D2856' }}
-                                className={`menu-container absolute inset-0 bg-surface rounded-2xl flex items-center justify-center gap-3 px-3 shadow-lg transition-opacity duration-150 ease-out ${
+                                style={{ backgroundColor: '#1E1B4B' }}
+                                className={`menu-container absolute inset-0 rounded-2xl flex items-center justify-between gap-2 px-3.5 shadow-lg transition-opacity duration-150 ease-out border border-emerald-400/30 ${
                                     isFinishOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
                                 }`}
                             >
-                                <p className="text-white text-[9px] font-black uppercase tracking-widest flex-1">Finalizar atendimento?</p>
-                                <div className="flex gap-2">
+                                <div className="min-w-0 flex-1">
+                                    <p className="text-white text-xs font-extrabold truncate">
+                                        Finalizar <span className="text-emerald-400">{formatCurrency(apt.price || 0)}</span>?
+                                    </p>
+                                    <p className="text-[10px] text-slate-300 truncate">
+                                        {capitalizeName(apt.clientName)}
+                                    </p>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
                                     <button 
                                         type="button"
                                         onClick={(e) => { 
@@ -3226,7 +3621,7 @@ const AgendaView: React.FC<{
                                             setActiveFinishMenu(null); 
                                             handleFinish(apt.id); 
                                         }}
-                                        className="h-8 px-4 bg-green-600 hover:bg-green-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg transition-colors cursor-pointer"
+                                        className="h-10 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer"
                                     >
                                         Sim
                                     </button>
@@ -3236,33 +3631,33 @@ const AgendaView: React.FC<{
                                             e.stopPropagation();
                                             setActiveFinishMenu(null);
                                         }}
-                                        className="h-8 px-4 bg-primary hover:bg-primary/80 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-colors cursor-pointer"
+                                        className="h-10 px-3.5 bg-white/10 hover:bg-white/15 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
                                     >
                                         Não
                                     </button>
                                 </div>
                             </div>
 
-                            {/* Menu de Retorno */}
+                            {/* Confirmação Inline de Retorno */}
                             <div 
                                 aria-hidden={!isRevertOpen}
                                 onClick={(e) => e.stopPropagation()}
-                                style={{ backgroundColor: '#2D2856' }}
-                                className={`menu-container absolute inset-0 bg-surface rounded-2xl flex items-center justify-center gap-3 px-3 shadow-lg transition-opacity duration-150 ease-out ${
+                                style={{ backgroundColor: '#1E1B4B' }}
+                                className={`menu-container absolute inset-0 rounded-2xl flex items-center justify-between gap-2 px-3.5 shadow-lg transition-opacity duration-150 ease-out border border-amber-400/30 ${
                                     isRevertOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
                                 }`}
                             >
-                                <p className="text-white text-[9px] font-black uppercase tracking-widest flex-1">Retornar atendimento?</p>
-                                <div className="flex gap-2">
+                                <p className="text-white text-xs font-extrabold flex-1">Retornar atendimento?</p>
+                                <div className="flex items-center gap-2 shrink-0">
                                     <button 
                                         type="button"
                                         onClick={(e) => { 
                                             e.stopPropagation();
                                             setActiveRevertMenu(null); 
                                             revertAppointment(apt.id); 
-                                            onSuccess?.('Atendimento retornado com sucesso!');
+                                            onSuccess?.('✓ Atendimento retornado para a agenda');
                                         }}
-                                        className="h-8 px-4 bg-secondary hover:bg-secondary/80 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg transition-colors cursor-pointer"
+                                        className="h-10 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer"
                                     >
                                         Sim
                                     </button>
@@ -3272,7 +3667,7 @@ const AgendaView: React.FC<{
                                             e.stopPropagation();
                                             setActiveRevertMenu(null);
                                         }}
-                                        className="h-8 px-4 bg-primary hover:bg-primary/80 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-colors cursor-pointer"
+                                        className="h-10 px-3.5 bg-white/10 hover:bg-white/15 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
                                     >
                                         Não
                                     </button>
@@ -3416,7 +3811,7 @@ const AgendaView: React.FC<{
                                                                 e.stopPropagation();
                                                                 setActiveRevertMenu(null); 
                                                                 revertAppointment(apt.id); 
-                                                                onSuccess?.('Atendimento retornado com sucesso!');
+                                                                onSuccess?.('✓ Atendimento retornado para a agenda');
                                                             }}
                                                             className="h-8 px-4 bg-secondary hover:bg-secondary/80 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg transition-colors cursor-pointer"
                                                         >
@@ -3677,6 +4072,271 @@ const AgendaView: React.FC<{
           </div>
         )}
       </AnimatePresence>
+
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {activeMoreMenuAptId && (() => {
+              const targetApt = appointments.find(a => a.id === activeMoreMenuAptId);
+              if (!targetApt) return null;
+              const aptDur = targetApt.duration || 30;
+              const aptEnd = calculateEndTime(targetApt.time, aptDur);
+              const isAptCompleted = targetApt.status === 'completed';
+              const isAptNoShow = targetApt.status === 'no-show';
+              const digits = (targetApt.phone || '').replace(/\D/g, '');
+              const hasPhone = digits.length >= 10;
+              const waUrl = hasPhone
+                ? `https://api.whatsapp.com/send?phone=${digits.startsWith('55') && digits.length >= 12 ? digits : `55${digits}`}`
+                : '';
+
+              return (
+                <motion.div
+                  key={`action-sheet-${targetApt.id}`}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.18 }}
+                  className="fixed inset-0 z-[350] flex items-end justify-center bg-black/75 backdrop-blur-sm"
+                  onClick={() => {
+                    setActiveMoreMenuAptId(null);
+                    setMoreMenuConfirmAction(null);
+                  }}
+                >
+                  <motion.div
+                    initial={{ y: '100%' }}
+                    animate={{ y: 0 }}
+                    exit={{ y: '100%' }}
+                    transition={{ type: 'spring', damping: 28, stiffness: 320 }}
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-md mx-auto rounded-t-3xl bg-[#0F1E35] border-t border-white/15 p-4 pb-[calc(1.5rem+env(safe-area-inset-bottom))] shadow-2xl flex flex-col"
+                  >
+                    {/* Alça de arraste */}
+                    <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-3" />
+
+                    {/* Header do Action Sheet */}
+                    <div className="flex items-start justify-between gap-3 pb-3 mb-3 border-b border-white/10">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-black text-amber-400">
+                            {targetApt.time} – {aptEnd}
+                          </span>
+                          <span className="text-[11px] font-semibold text-slate-300 bg-white/10 px-2 py-0.5 rounded-md">
+                            {aptDur} min
+                          </span>
+                        </div>
+                        <h3 className="text-base font-extrabold text-white truncate mt-1">
+                          {capitalizeName(targetApt.clientName)}
+                        </h3>
+                        <p className="text-xs font-semibold text-slate-300 truncate mt-0.5">
+                          {targetApt.service} • <span className="text-emerald-400 font-bold">{formatCurrency(targetApt.price || 0)}</span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveMoreMenuAptId(null);
+                          setMoreMenuConfirmAction(null);
+                        }}
+                        className="w-10 h-10 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center shrink-0 transition-colors"
+                        aria-label="Fechar menu"
+                      >
+                        <X size={20} />
+                      </button>
+                    </div>
+
+                    {/* Grid 2x2 no topo: Cliente, Foto, Editar, WhatsApp */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        disabled={!targetApt.phone}
+                        onClick={() => {
+                          const phoneToOpen = targetApt.phone;
+                          setActiveMoreMenuAptId(null);
+                          setMoreMenuConfirmAction(null);
+                          if (phoneToOpen) onOpenCustomer(phoneToOpen);
+                        }}
+                        className={`min-h-[46px] px-3 py-2.5 rounded-xl border flex items-center gap-2.5 text-left transition-all ${
+                          !targetApt.phone
+                            ? 'bg-white/[0.03] border-white/5 text-slate-500 opacity-50 cursor-not-allowed'
+                            : 'bg-white/5 hover:bg-white/10 border-white/10 text-white active:scale-[0.98]'
+                        }`}
+                      >
+                        <div className="w-8 h-8 rounded-lg bg-sky-500/15 text-sky-400 flex items-center justify-center shrink-0">
+                          <User size={17} />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold block truncate">Cliente</span>
+                          <span className="text-[10px] text-slate-400 block truncate">
+                            {targetApt.phone ? 'Ver ficha' : 'Sem telefone'}
+                          </span>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isAptNoShow || !targetApt.phone}
+                        onClick={() => {
+                          const phoneForPhoto = targetApt.phone;
+                          setActiveMoreMenuAptId(null);
+                          setMoreMenuConfirmAction(null);
+                          if (phoneForPhoto) handleCameraClick(phoneForPhoto);
+                        }}
+                        className={`min-h-[46px] px-3 py-2.5 rounded-xl border flex items-center gap-2.5 text-left transition-all ${
+                          isAptNoShow || !targetApt.phone
+                            ? 'bg-white/[0.03] border-white/5 text-slate-500 opacity-50 cursor-not-allowed'
+                            : 'bg-white/5 hover:bg-white/10 border-white/10 text-white active:scale-[0.98]'
+                        }`}
+                      >
+                        <div className="w-8 h-8 rounded-lg bg-violet-500/15 text-violet-400 flex items-center justify-center shrink-0">
+                          <Camera size={17} />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold block truncate">Foto</span>
+                          <span className="text-[10px] text-slate-400 block truncate">Salvar corte</span>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isAptCompleted || isAptNoShow}
+                        onClick={() => {
+                          setActiveMoreMenuAptId(null);
+                          setMoreMenuConfirmAction(null);
+                          onReschedule(targetApt);
+                        }}
+                        className={`min-h-[46px] px-3 py-2.5 rounded-xl border flex items-center gap-2.5 text-left transition-all ${
+                          isAptCompleted || isAptNoShow
+                            ? 'bg-white/[0.03] border-white/5 text-slate-500 opacity-50 cursor-not-allowed'
+                            : 'bg-white/5 hover:bg-white/10 border-white/10 text-white active:scale-[0.98]'
+                        }`}
+                      >
+                        <div className="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                          <Edit3 size={17} />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold block truncate">Editar</span>
+                          <span className="text-[10px] text-slate-400 block truncate">Horário / serviço</span>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!hasPhone}
+                        onClick={() => {
+                          if (!hasPhone) return;
+                          setActiveMoreMenuAptId(null);
+                          setMoreMenuConfirmAction(null);
+                          window.open(waUrl, '_blank', 'noopener,noreferrer');
+                        }}
+                        className={`min-h-[46px] px-3 py-2.5 rounded-xl border flex items-center gap-2.5 text-left transition-all ${
+                          !hasPhone
+                            ? 'bg-white/[0.03] border-white/5 text-slate-500 opacity-50 cursor-not-allowed'
+                            : 'bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/25 text-white active:scale-[0.98]'
+                        }`}
+                      >
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${hasPhone ? 'bg-emerald-500/20 text-emerald-400' : 'bg-white/5 text-slate-500'}`}>
+                          <span className="flex items-center justify-center">
+                            <FaWhatsapp size={17} />
+                          </span>
+                        </div>
+                        <div className="min-w-0">
+                          <span className={`text-xs font-bold block truncate ${hasPhone ? 'text-emerald-300' : 'text-slate-500'}`}>WhatsApp</span>
+                          <span className={`text-[10px] block truncate ${hasPhone ? 'text-emerald-400/80' : 'text-slate-500'}`}>
+                            {hasPhone ? 'Enviar mensagem' : 'Sem telefone'}
+                          </span>
+                        </div>
+                      </button>
+                    </div>
+
+                    {/* Divisor sutil + Linha inferior de ações de exceção/perigo em 2 colunas */}
+                    {!isAptCompleted && !isAptNoShow && (
+                      <>
+                        <div className="border-t border-white/10 my-3" />
+                        <div>
+                          {moreMenuConfirmAction === 'noshow' ? (
+                            <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2.5">
+                              <p className="text-xs font-bold text-amber-200 text-center">
+                                Confirmar falta de {capitalizeName(targetApt.clientName)}?
+                              </p>
+                              <div className="grid grid-cols-2 gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    markNoShow(targetApt.id);
+                                    setActiveMoreMenuAptId(null);
+                                    setMoreMenuConfirmAction(null);
+                                    onSuccess?.('✓ Falta registrada na agenda');
+                                  }}
+                                  className="min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs uppercase tracking-wider transition-colors"
+                                >
+                                  Confirmar Falta
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMoreMenuConfirmAction(null)}
+                                  className="min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 text-white font-bold text-xs uppercase tracking-wider transition-colors"
+                                >
+                                  Voltar
+                                </button>
+                              </div>
+                            </div>
+                          ) : moreMenuConfirmAction === 'cancel' ? (
+                            <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 space-y-2.5">
+                              <p className="text-xs font-bold text-rose-200 text-center">
+                                Deseja realmente excluir este agendamento?
+                              </p>
+                              <div className="grid grid-cols-2 gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    deleteAppointment(targetApt.id);
+                                    setActiveMoreMenuAptId(null);
+                                    setMoreMenuConfirmAction(null);
+                                    onSuccess?.('✓ Agendamento excluído da agenda');
+                                  }}
+                                  className="min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xs uppercase tracking-wider transition-colors"
+                                >
+                                  Sim, Excluir
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMoreMenuConfirmAction(null)}
+                                  className="min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 text-white font-bold text-xs uppercase tracking-wider transition-colors"
+                                >
+                                  Voltar
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() => setMoreMenuConfirmAction('noshow')}
+                                className="min-h-[44px] px-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 text-amber-300 font-bold text-xs flex items-center justify-center gap-2 transition-colors active:scale-[0.98]"
+                              >
+                                <AlertTriangle size={15} className="text-amber-400 shrink-0" />
+                                <span className="truncate">Registrar falta</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setMoreMenuConfirmAction('cancel')}
+                                className="min-h-[44px] px-3 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-400 font-bold text-xs flex items-center justify-center gap-2 transition-colors active:scale-[0.98]"
+                              >
+                                <Trash2 size={15} className="text-rose-400 shrink-0" />
+                                <span className="truncate">Excluir</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </motion.div>
+                </motion.div>
+              );
+            })()}
+          </AnimatePresence>,
+          document.body
+        )}
     </div>
   );
 };
@@ -3861,11 +4521,39 @@ const AddAppointmentModal: React.FC<{
   selectedTime?: string; 
   prefilledCustomer?: Customer | null;
   isExceptional?: boolean;
+  editingAppointment?: Appointment | null;
   onClose: () => void;
-  onSuccess?: () => void;
-}> = ({ selectedDate: initialDate, selectedTime: initialTime, prefilledCustomer, isExceptional = false, onClose, onSuccess }) => {
+  onSuccess?: (savedTime?: string, isEdit?: boolean) => void;
+}> = ({
+  selectedDate: initialDate,
+  selectedTime: initialTime,
+  prefilledCustomer,
+  isExceptional = false,
+  editingAppointment = null,
+  onClose,
+  onSuccess
+}) => {
   useLockBodyScroll();
-  const { addAppointment, appointments, weeklySchedule, services, customers, addCustomer, staff, currentStaff, selectedStaffId, activeTenant, userRole, session } = useStore();
+  const {
+    addAppointment,
+    updateAppointment,
+    appointments,
+    weeklySchedule,
+    blockedSlots,
+    unblockedSlots,
+    services,
+    customers,
+    addCustomer,
+    staff,
+    currentStaff,
+    barberProfile,
+    selectedStaffId,
+    activeTenant,
+    userRole,
+    session
+  } = useStore();
+
+  const isEditing = Boolean(editingAppointment?.id);
 
   const getRoundedCurrentTime = () => {
     const now = new Date();
@@ -3879,8 +4567,16 @@ const AddAppointmentModal: React.FC<{
 
   const isAdmin = userRole === 'admin_owner' || userRole === 'admin';
   const activeStaffMembers = useMemo(() => staff.filter(s => s.status === 'active'), [staff]);
-  const myStaff = useMemo(() => activeStaffMembers.find(s => s.userId === session?.user?.id || s.id === session?.user?.id) || (currentStaff?.status === 'active' ? currentStaff : null), [activeStaffMembers, session?.user?.id, currentStaff]);
+  const myStaff = useMemo(
+    () =>
+      activeStaffMembers.find(s => s.userId === session?.user?.id || s.id === session?.user?.id) ||
+      (currentStaff?.status === 'active' ? currentStaff : null),
+    [activeStaffMembers, session?.user?.id, currentStaff]
+  );
   const initialStaffId = useMemo(() => {
+    if (editingAppointment?.staffId) {
+      return editingAppointment.staffId;
+    }
     if (!isAdmin) {
       return (currentStaff?.status === 'active' ? currentStaff.id : '') || myStaff?.id || '';
     }
@@ -3889,30 +4585,89 @@ const AddAppointmentModal: React.FC<{
       if (selectedMember) return selectedMember.id;
     }
     return (currentStaff?.status === 'active' ? currentStaff.id : '') || myStaff?.id || activeStaffMembers[0]?.id || '';
-  }, [isAdmin, currentStaff, myStaff, selectedStaffId, activeStaffMembers]);
+  }, [editingAppointment?.staffId, isAdmin, currentStaff, myStaff, selectedStaffId, activeStaffMembers]);
+
+  // Resolver cliente inicial quando estamos editando um agendamento existente
+  const initialResolvedCustomer = useMemo<Customer | null>(() => {
+    if (prefilledCustomer) return prefilledCustomer;
+    if (!editingAppointment) return null;
+    const normPhone = normalizePhone(editingAppointment.phone || '');
+    const digits = (editingAppointment.phone || '').replace(/\D/g, '');
+    if (normPhone || digits.length >= 10) {
+      const found = (Object.values(customers) as Customer[]).find(c => {
+        const cNorm = c.phoneNormalized || normalizePhone(c.phone || '');
+        const cDigits = (c.phone || '').replace(/\D/g, '');
+        return (cNorm && cNorm === normPhone) || (digits && cDigits === digits);
+      });
+      if (found) return found;
+    }
+    return {
+      phone: editingAppointment.phone || '',
+      name: editingAppointment.clientName || 'Cliente',
+      cutCount: 0,
+      history: [],
+      photos: []
+    };
+  }, [prefilledCustomer, editingAppointment, customers]);
+
+  // Resolver serviços iniciais quando estamos editando um agendamento existente
+  const initialServiceIds = useMemo<string[]>(() => {
+    if (!editingAppointment?.service) return [];
+    const tokens = editingAppointment.service
+      .split(/[,+]/)
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean);
+    const matched = services
+      .filter(s => tokens.includes(s.name.trim().toLowerCase()))
+      .map(s => s.id);
+    if (matched.length > 0) return matched;
+    const partialMatched = services
+      .filter(s =>
+        tokens.some(t => s.name.toLowerCase().includes(t) || t.includes(s.name.toLowerCase()))
+      )
+      .map(s => s.id);
+    return partialMatched.length > 0 ? partialMatched : (services[0]?.id ? [services[0].id] : []);
+  }, [editingAppointment?.service, services]);
+
+  const cleanInitialObs = useMemo(() => {
+    if (!editingAppointment?.observation) return '';
+    return editingAppointment.observation.replace(/^\[EXCEPCIONAL\]\s*/i, '').trim();
+  }, [editingAppointment?.observation]);
 
   const [searchTerm, setSearchTerm] = useState('');
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(prefilledCustomer || null);
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(initialResolvedCustomer);
   const [isNewCustomer, setIsNewCustomer] = useState(false);
-  const [saveToContacts, setSaveToContacts] = useState(true);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [isDateTimeExpanded, setIsDateTimeExpanded] = useState<boolean>(() => {
+    if (editingAppointment) return false;
+    return !initialTime || isExceptional;
+  });
+  const [showObservation, setShowObservation] = useState<boolean>(() => Boolean(cleanInitialObs));
 
   const [formData, setFormData] = useState({
-    name: prefilledCustomer?.name || '',
-    phone: prefilledCustomer?.phone || '',
-    date: initialDate,
-    time: isExceptional ? getRoundedCurrentTime() : (initialTime || ''),
-    serviceIds: [] as string[],
-    observation: '',
+    name: editingAppointment?.clientName || prefilledCustomer?.name || '',
+    phone: editingAppointment?.phone || prefilledCustomer?.phone || '',
+    date: editingAppointment?.date || initialDate,
+    time: editingAppointment?.time
+      ? normalizeTime(editingAppointment.time)
+      : isExceptional
+      ? getRoundedCurrentTime()
+      : initialTime || '',
+    serviceIds: initialServiceIds,
+    observation: cleanInitialObs,
     staffId: initialStaffId
   });
 
   const [duplicateCustomer, setDuplicateCustomer] = useState<Customer | null>(null);
-  const [isDuplicateDetected, setIsDuplicateDetected] = useState(false);
-  const [isButtonFlashing, setIsButtonFlashing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const warningRef = useRef<HTMLDivElement>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const effectiveStaffId = useMemo(() => {
+    return isAdmin
+      ? (formData.staffId || (currentStaff?.status === 'active' ? currentStaff.id : '') || (myStaff?.status === 'active' ? myStaff.id : '') || activeStaffMembers[0]?.id || '')
+      : ((currentStaff?.status === 'active' ? currentStaff.id : '') || (myStaff?.status === 'active' ? myStaff.id : ''));
+  }, [isAdmin, formData.staffId, currentStaff, myStaff, activeStaffMembers]);
 
   // Modo de busca explícito
   const inputMode: ClientInputMode = useMemo(() => {
@@ -3922,45 +4677,43 @@ const AddAppointmentModal: React.FC<{
   // Filter customers based on search term and inputMode
   const filteredCustomers = useMemo(() => {
     const trimmed = searchTerm.trim();
-    if (trimmed.length < 2) return [];
+    if (trimmed.length < 1) return [];
 
     const allCustomers = Object.values(customers) as Customer[];
 
     if (inputMode === 'name') {
       const termLower = trimmed.toLowerCase();
-      return allCustomers.filter(c => {
-        const nameLower = (c.name || '').toLowerCase();
-        return nameLower.includes(termLower);
-      }).slice(0, 5);
+      return allCustomers
+        .filter(c => (c.name || '').toLowerCase().includes(termLower))
+        .slice(0, 5);
     }
 
-    // Modo phone
     const rawDigits = trimmed.replace(/\D/g, '');
-    if (rawDigits.length < 2) return [];
+    if (rawDigits.length < 2 || rawDigits.length > 11) return [];
 
-    // Se tiver mais de 11 dígitos, não pesquisa cliente
-    if (rawDigits.length > 11) return [];
-
-    // Se tiver 10 ou 11 dígitos (telefone completo com DDD)
     if (rawDigits.length === 10 || rawDigits.length === 11) {
       const normSearch = normalizePhone(rawDigits);
-      return allCustomers.filter(c => {
-        const cDigits = (c.phone || '').replace(/\D/g, '');
-        const cNorm = normalizePhone(c.phone || '');
-        return cDigits === rawDigits || cNorm === normSearch;
-      }).slice(0, 5);
+      return allCustomers
+        .filter(c => {
+          const cDigits = (c.phone || '').replace(/\D/g, '');
+          const cNorm = normalizePhone(c.phone || '');
+          return cDigits === rawDigits || (cNorm && cNorm === normSearch);
+        })
+        .slice(0, 5);
     }
 
-    // Busca parcial (menos de 10 dígitos)
-    return allCustomers.filter(c => {
-      const cDigits = (c.phone || '').replace(/\D/g, '');
-      const cNorm = normalizePhone(c.phone || '');
-      return cDigits.includes(rawDigits) || cNorm.includes(rawDigits);
-    }).slice(0, 5);
+    return allCustomers
+      .filter(c => {
+        const cDigits = (c.phone || '').replace(/\D/g, '');
+        const cNorm = normalizePhone(c.phone || '');
+        return cDigits.includes(rawDigits) || cNorm.includes(rawDigits);
+      })
+      .slice(0, 5);
   }, [customers, searchTerm, inputMode]);
 
   const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
+    setSubmitError(null);
 
     if (!value) {
       setSearchTerm('');
@@ -3972,26 +4725,17 @@ const AddAppointmentModal: React.FC<{
     if (isPhoneLikeInput(value)) {
       const digits = value.replace(/\D/g, '');
       if (digits.length > 11) {
-        const currentDigits = searchTerm.replace(/\D/g, '');
-        if (currentDigits.length === 11) {
-          setSearchError('O telefone pode ter no máximo 11 dígitos com DDD.');
-        } else {
-          setSearchError('O telefone informado possui mais de 11 dígitos. Confira o número antes de continuar.');
-        }
+        setSearchError('O telefone pode ter no máximo 11 dígitos com DDD.');
         setShowDropdown(true);
         return;
       }
-
       setSearchError(null);
       setSearchTerm(formatPhone(digits));
       setShowDropdown(true);
-      setShowErrorMsg(false);
     } else {
-      // Modo name: texto livre, sem limite de 11 caracteres, sem formatPhone
       setSearchError(null);
       setSearchTerm(value);
       setShowDropdown(true);
-      setShowErrorMsg(false);
     }
   };
 
@@ -4001,9 +4745,8 @@ const AddAppointmentModal: React.FC<{
       const digits = pastedText.replace(/\D/g, '');
       if (digits.length > 11) {
         e.preventDefault();
-        setSearchError('O telefone informado possui mais de 11 dígitos. Confira o número antes de continuar.');
+        setSearchError('O telefone informado possui mais de 11 dígitos.');
         setShowDropdown(true);
-        return;
       }
     }
   };
@@ -4013,63 +4756,76 @@ const AddAppointmentModal: React.FC<{
     setFormData(prev => ({
       ...prev,
       name: capitalizeName(customer.name),
-      phone: customer.phone
+      phone: customer.phone || ''
     }));
     setSearchTerm('');
     setSearchError(null);
     setShowDropdown(false);
     setIsNewCustomer(false);
     setDuplicateCustomer(null);
+    setSubmitError(null);
   };
 
-  const handleCreateNewByName = () => {
+  const handleStartNewCustomer = () => {
     const trimmed = searchTerm.trim();
-    if (!trimmed) return;
-    setIsNewCustomer(true);
-    setFormData(prev => ({
-      ...prev,
-      name: capitalizeName(trimmed),
-      phone: ''
-    }));
-    setSelectedCustomer(null);
-    setSearchTerm('');
-    setSearchError(null);
-    setShowDropdown(false);
-    setDuplicateCustomer(null);
-  };
+    const digits = trimmed.replace(/\D/g, '');
+    const isPhone = isPhoneLikeInput(trimmed) && digits.length >= 8;
 
-  const handleCreateNewByPhone = () => {
-    const digits = searchTerm.replace(/\D/g, '');
-    if (digits.length !== 10 && digits.length !== 11) return;
     setIsNewCustomer(true);
+    setSelectedCustomer(null);
     setFormData(prev => ({
       ...prev,
-      name: '',
-      phone: formatPhone(digits)
+      name: !isPhone && trimmed ? capitalizeName(trimmed) : '',
+      phone: isPhone ? formatPhone(digits.slice(0, 11)) : ''
     }));
-    setSelectedCustomer(null);
     setSearchTerm('');
     setSearchError(null);
     setShowDropdown(false);
     setDuplicateCustomer(null);
+    setSubmitError(null);
   };
 
   const clearSelectedCustomer = () => {
     setSelectedCustomer(null);
     setIsNewCustomer(false);
     setDuplicateCustomer(null);
+    setSubmitError(null);
     setFormData(prev => ({
       ...prev,
       name: '',
       phone: ''
     }));
   };
-  const [errors, setErrors] = useState<{name?: boolean, phone?: boolean, time?: boolean, services?: boolean}>({});
-  const [showErrorMsg, setShowErrorMsg] = useState(false);
+
+  // Detect existing customer by normalized phone digits when typing new customer phone
+  const handleNewCustomerPhoneChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value;
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length > 11) return;
+
+    const formatted = digits.length > 0 ? formatPhone(digits) : '';
+    setFormData(prev => ({ ...prev, phone: formatted }));
+    setSubmitError(null);
+
+    if (digits.length === 10 || digits.length === 11) {
+      const norm = normalizePhone(digits);
+      const existing = (Object.values(customers) as Customer[]).find(c => {
+        const cNorm = c.phoneNormalized || normalizePhone(c.phone || '');
+        const cDigits = (c.phone || '').replace(/\D/g, '');
+        return (cNorm && cNorm === norm) || cDigits === digits;
+      });
+      setDuplicateCustomer(existing || null);
+    } else {
+      setDuplicateCustomer(null);
+    }
+  };
 
   const dayOfWeek = new Date(formData.date + 'T12:00:00').getDay();
   const dayConfig = weeklySchedule[dayOfWeek];
-  const generatedSlots = useMemo(() => dayConfig?.isOpen ? generateTimeSlots(dayConfig.start, dayConfig.end) : [], [dayConfig]);
+  const generatedSlots = useMemo(
+    () => (dayConfig?.isOpen ? generateTimeSlots(dayConfig.start, dayConfig.end) : []),
+    [dayConfig]
+  );
 
   const isWithinRegularHours = useMemo(() => {
     if (!formData.time || !dayConfig?.isOpen) return false;
@@ -4077,744 +4833,858 @@ const AddAppointmentModal: React.FC<{
     return generatedSlots.includes(normalized);
   }, [formData.time, generatedSlots, dayConfig]);
 
-  const isSlotPast = (slot: string) => {
-    const today = getTodayString();
-    if (formData.date < today) return true;
-    if (formData.date > today) return false;
-    const [h, m] = slot.split(':').map(Number);
-    const now = new Date();
-    const slotDate = new Date();
-    slotDate.setHours(h, m, 0, 0);
-    return slotDate < now;
-  };
+  const isSlotPast = useCallback(
+    (slot: string) => {
+      if (
+        isEditing &&
+        editingAppointment &&
+        formData.date === editingAppointment.date &&
+        normalizeTime(slot) === normalizeTime(editingAppointment.time)
+      ) {
+        return false;
+      }
+      const today = getTodayString();
+      if (formData.date < today) return true;
+      if (formData.date > today) return false;
+      const [h, m] = slot.split(':').map(Number);
+      const now = new Date();
+      const slotDate = new Date();
+      slotDate.setHours(h, m, 0, 0);
+      return slotDate < now;
+    },
+    [formData.date, isEditing, editingAppointment]
+  );
 
   const toggleService = (id: string) => {
     setFormData(prev => ({
       ...prev,
-      serviceIds: prev.serviceIds.includes(id) 
+      serviceIds: prev.serviceIds.includes(id)
         ? prev.serviceIds.filter(sid => sid !== id)
         : [...prev.serviceIds, id]
     }));
-    setErrors(prev => ({...prev, services: false}));
-    setShowErrorMsg(false);
+    setSubmitError(null);
   };
 
-  const selectedServices = services.filter(s => formData.serviceIds.includes(s.id));
-  const totalPrice = selectedServices.reduce((sum, s) => sum + s.price, 0);
-  const totalDuration = selectedServices.reduce((sum, s) => sum + (s.duration || 15), 0);
+  const selectedServices = useMemo(
+    () => services.filter(s => formData.serviceIds.includes(s.id)),
+    [services, formData.serviceIds]
+  );
+  const totalPrice = useMemo(
+    () => selectedServices.reduce((sum, s) => sum + s.price, 0),
+    [selectedServices]
+  );
+  const totalDuration = useMemo(
+    () => selectedServices.reduce((sum, s) => sum + (s.duration || 30), 0),
+    [selectedServices]
+  );
+  const effectiveDuration = totalDuration > 0 ? totalDuration : 30;
+  const computedEndTime = useMemo(
+    () => (formData.time ? calculateEndTime(formData.time, effectiveDuration) : ''),
+    [formData.time, effectiveDuration]
+  );
 
-  const bookedSlots = useMemo(() => {
-    const booked: string[] = [];
-    appointments.filter(a => a.date === formData.date).forEach(a => {
-      const slots = getOccupiedSlots(a.time, a.duration || 15);
-      booked.push(...slots);
+  // Continuous Duration Anti-Overbooking: combine staff's active appointments (ignoring editingAppointment.id) + manual blocked slots + weekly breaks
+  const unavailableSlots = useMemo(() => {
+    const occupied = new Set<string>();
+
+    // 1. Active appointments for the selected professional on this date (ignoring own appointment when editing)
+    appointments
+      .filter(a => {
+        if (editingAppointment?.id && a.id === editingAppointment.id) return false;
+        if (a.date !== formData.date) return false;
+        if (a.status === 'cancelled' || a.status === 'no-show') return false;
+        if (effectiveStaffId && a.staffId && a.staffId !== effectiveStaffId) return false;
+        return true;
+      })
+      .forEach(a => {
+        const slots = getOccupiedSlots(normalizeTime(a.time), a.duration || 30);
+        slots.forEach(s => occupied.add(normalizeTime(s)));
+      });
+
+    // 2. Manual blocked slots & recurring weekly breaks (unless manually unblocked for this date)
+    const manualBlockedForDate = (blockedSlots[formData.date] || []).map(s => normalizeTime(s));
+    const manualUnblockedForDate = new Set((unblockedSlots[formData.date] || []).map(s => normalizeTime(s)));
+    const weeklyBreaksForDay = (dayConfig?.breaks || []).map(b => normalizeTime(b));
+
+    manualBlockedForDate.forEach(s => occupied.add(s));
+    weeklyBreaksForDay.forEach(b => {
+      if (!manualUnblockedForDate.has(b)) {
+        occupied.add(b);
+      }
     });
-    return booked;
-  }, [appointments, formData.date]);
 
-  const isSlotAvailable = (slot: string) => {
-    if (bookedSlots.includes(slot)) return false;
-    const requiredSlots = getOccupiedSlots(slot, totalDuration);
-    return requiredSlots.every(s => generatedSlots.includes(s) && !bookedSlots.includes(s));
-  };
+    return occupied;
+  }, [appointments, editingAppointment?.id, formData.date, effectiveStaffId, blockedSlots, unblockedSlots, dayConfig]);
 
-  const executeFinalSave = async (data: typeof formData, isNew: boolean, save: boolean) => {
+  const isSlotAvailableForDuration = useCallback(
+    (slot: string, durationMins: number) => {
+      const normSlot = normalizeTime(slot);
+      if (unavailableSlots.has(normSlot)) return false;
+      const requiredSlots = getOccupiedSlots(normSlot, durationMins || 30);
+      return requiredSlots.every(s => {
+        const normS = normalizeTime(s);
+        return generatedSlots.includes(normS) && !unavailableSlots.has(normS);
+      });
+    },
+    [unavailableSlots, generatedSlots]
+  );
+
+  const visibleTimeSlots = useMemo(
+    () => generatedSlots.filter(slot => !isSlotPast(slot)),
+    [generatedSlots, isSlotPast]
+  );
+
+  const isSelectedTimeAvailable = useMemo(() => {
+    if (!formData.time) return false;
+    if (isExceptional) {
+      return !isWithinRegularHours;
+    }
+    if (isSlotPast(formData.time)) return false;
+    return isSlotAvailableForDuration(formData.time, effectiveDuration);
+  }, [formData.time, isExceptional, isWithinRegularHours, isSlotPast, isSlotAvailableForDuration, effectiveDuration]);
+
+  // Validation states for Smart CTA
+  const phoneDigits = (formData.phone || '').replace(/\D/g, '');
+  const isPhoneValidOrEmpty = useMemo(() => {
+    if (phoneDigits.length === 0) return true; // Optional for walk-in
+    return validateBrazilianPhone(formData.phone).valid;
+  }, [phoneDigits.length, formData.phone]);
+
+  const hasValidClient = Boolean(formData.name.trim()) && isPhoneValidOrEmpty;
+  const hasValidServices = formData.serviceIds.length > 0;
+  const canSubmit = hasValidClient && hasValidServices && isSelectedTimeAvailable && !isSubmitting;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitError(null);
+
+    if (!formData.name.trim()) {
+      setSubmitError('Informe o nome do cliente.');
+      return;
+    }
+
+    if (phoneDigits.length > 0) {
+      const val = validateBrazilianPhone(formData.phone);
+      if (!val.valid) {
+        setSubmitError(val.message || 'WhatsApp inválido. Digite DDD + número ou deixe em branco.');
+        return;
+      }
+    }
+
+    if (formData.serviceIds.length === 0) {
+      setSubmitError('Selecione pelo menos um serviço.');
+      return;
+    }
+
+    if (!formData.time || !isSelectedTimeAvailable) {
+      setIsDateTimeExpanded(true);
+      setSubmitError(
+        formData.time
+          ? `O horário ${formData.time} não comporta ${effectiveDuration} min contínuos livres. Escolha outro horário.`
+          : 'Selecione um horário disponível.'
+      );
+      return;
+    }
+
+    if (!effectiveStaffId) {
+      setSubmitError('Profissional não identificado.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      const val = validateBrazilianPhone(data.phone);
-      if (!val.valid) {
-        throw new Error(val.message);
+      let existingLinkedCustomer: Customer | null = selectedCustomer;
+      if (!existingLinkedCustomer && phoneDigits.length >= 10) {
+        const norm = normalizePhone(phoneDigits);
+        existingLinkedCustomer =
+          (Object.values(customers) as Customer[]).find(c => {
+            const cNorm = c.phoneNormalized || normalizePhone(c.phone || '');
+            const cDigits = (c.phone || '').replace(/\D/g, '');
+            return (cNorm && cNorm === norm) || cDigits === phoneDigits;
+          }) || null;
       }
 
-      const effectiveStaffId = isAdmin 
-        ? (data.staffId || (currentStaff?.status === 'active' ? currentStaff.id : '') || (myStaff?.status === 'active' ? myStaff.id : '') || activeStaffMembers[0]?.id) 
-        : ((currentStaff?.status === 'active' ? currentStaff.id : '') || (myStaff?.status === 'active' ? myStaff.id : ''));
+      const finalClientName = capitalizeName(formData.name.trim());
+      const finalPhone = phoneDigits.length > 0 ? formData.phone : '';
+      const finalServiceStr = selectedServices.map(s => s.name).join(', ');
+      const finalObs = isExceptional
+        ? `[EXCEPCIONAL] ${formData.observation.trim()}`.trim()
+        : formData.observation.trim();
 
-      if (!effectiveStaffId) {
-        throw new Error("Profissional não identificado.");
+      if (isEditing && editingAppointment) {
+        await updateAppointment(editingAppointment.id, {
+          clientName: finalClientName,
+          phone: finalPhone,
+          staffId: effectiveStaffId,
+          date: formData.date,
+          time: normalizeTime(formData.time),
+          service: finalServiceStr,
+          price: totalPrice,
+          duration: totalDuration,
+          observation: finalObs
+        });
+      } else {
+        await addAppointment(
+          {
+            id: '',
+            tenantId: activeTenant?.id || undefined,
+            staffId: effectiveStaffId,
+            clientName: finalClientName,
+            phone: finalPhone,
+            date: formData.date,
+            time: formData.time,
+            service: finalServiceStr,
+            price: totalPrice,
+            duration: totalDuration,
+            observation: formData.observation.trim(),
+            status: 'pending',
+            createdAt: Date.now()
+          },
+          isExceptional,
+          formData.serviceIds
+        );
       }
 
-      // Salvar agendamento com confirmação do backend e UUID real
-      await addAppointment({
-        id: '',
-        tenantId: activeTenant?.id || undefined,
-        staffId: effectiveStaffId,
-        clientName: capitalizeName(data.name),
-        phone: data.phone,
-        date: data.date,
-        time: data.time,
-        service: selectedServices.map(s => s.name).join(', '),
-        price: totalPrice,
-        duration: totalDuration,
-        observation: data.observation,
-        status: 'pending',
-        createdAt: Date.now()
-      }, isExceptional, data.serviceIds);
-
-      // Salvar contato apenas se o agendamento foi salvo com sucesso
-      if (isNew && save) {
+      if (isNewCustomer && !existingLinkedCustomer) {
         try {
           await addCustomer({
-            phone: data.phone,
-            name: capitalizeName(data.name),
+            phone: finalPhone,
+            name: finalClientName,
             cutCount: 0,
             history: [],
             photos: []
           });
         } catch (custErr) {
-          console.warn("[NewAppointment] Aviso ao salvar contato:", custErr);
+          console.warn('[NewAppointment] Cliente já vinculado ou salvo:', custErr);
         }
       }
 
+      const savedTime = normalizeTime(formData.time);
       onClose();
-      onSuccess?.();
+      onSuccess?.(savedTime, isEditing);
     } catch (err: any) {
-      console.error("[NewAppointment] Erro ao salvar agendamento:", err);
-      alert(err?.message || "Erro ao processar agendamento.");
+      console.error('[AppointmentModal] Erro ao salvar agendamento:', err);
+      setSubmitError(err?.message || 'Erro ao processar agendamento.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const phoneVal = validateBrazilianPhone(formData.phone);
-    const newErrors = {
-      name: !formData.name.trim(),
-      phone: !phoneVal.valid,
-      time: !formData.time,
-      services: formData.serviceIds.length === 0
-    };
-    setErrors(newErrors);
-    if (newErrors.name || newErrors.phone || newErrors.time || newErrors.services) {
-      setShowErrorMsg(true);
-      return;
-    }
-
-    if (isNewCustomer && !duplicateCustomer) {
-      const normalizedInputPhone = phoneVal.normalized;
-      const existing = (Object.values(customers) as Customer[]).find(c => {
-        const cNorm = c.phoneNormalized || normalizePhone(c.phone);
-        return cNorm === normalizedInputPhone;
-      });
-      
-      if (existing) {
-        setDuplicateCustomer(existing);
-        setIsDuplicateDetected(true);
-        setIsButtonFlashing(true);
-        
-        // Trigger button flash reset
-        setTimeout(() => setIsButtonFlashing(false), 300);
-
-        // Scroll to warning
-        setTimeout(() => {
-          warningRef.current?.scrollIntoView({
-            behavior: 'smooth',
-            block: 'center'
-          });
-        }, 100);
-
-        // Reset shake after animation
-        setTimeout(() => {
-          setIsDuplicateDetected(false);
-        }, 400);
-
-        return;
-      }
-    }
-
-    await executeFinalSave(formData, isNewCustomer, saveToContacts);
-  };
-
-  return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
-      {/* Overlay */}
-      <motion.div 
+  const modalContent = (
+    <div className="fixed inset-0 z-[350]">
+      {/* Backdrop */}
+      <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
         onClick={onClose}
-        className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[190]"
+        className="fixed inset-0 bg-black/75 backdrop-blur-sm z-[350]"
       />
-      
-      {/* Modal Container */}
-      <motion.div 
-        initial={{ scale: 0.95, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        exit={{ scale: 0.95, opacity: 0 }}
-        transition={{ duration: 0.3, ease: "easeOut" }}
-        className="bg-surface  w-[90%] max-w-md rounded-[32px] shadow-2xl flex flex-col max-h-[85vh] relative z-[200] border border-title/30  overflow-hidden"
+
+      {/* Bottom Sheet Mobile-First Adaptável ao Teclado (92dvh, acima da barra de navegação) */}
+      <motion.div
+        initial={{ y: '100%' }}
+        animate={{ y: 0 }}
+        exit={{ y: '100%' }}
+        transition={{ type: 'spring', damping: 30, stiffness: 320 }}
+        className="fixed inset-x-0 bottom-0 z-[355] w-full max-w-md mx-auto h-[92dvh] max-h-[92dvh] rounded-t-3xl bg-[#0F1E35] border-t border-white/10 flex flex-col overflow-hidden shadow-2xl"
       >
-        <header className="px-6 pt-6 pb-4 flex justify-between items-center shrink-0 bg-surface  sticky top-0 z-10 mb-6">
-          <div className="flex items-center gap-2">
-            {isExceptional && <Zap size={20} className="text-amber-500 fill-amber-500" />}
-            <h2 className="text-lg font-bold text-white  uppercase tracking-tight">
-              {isExceptional ? 'Agendamento Excepcional' : 'Novo Agendamento'}
-            </h2>
-          </div>
-          <button onClick={onClose} className="w-10 h-10 rounded-full bg-primary/40  flex items-center justify-center text-title hover:bg-primary/40 :bg-surface transition-colors">
-            <X size={20} />
-          </button>
-        </header>
-        
-        <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
-          <div className="px-6 pb-6 space-y-6 overflow-y-auto flex-1 min-h-0 pr-4">
-            {isExceptional && (
-              <div className="space-y-4">
-                <div className="bg-amber-50  border border-amber-100  p-4 rounded-2xl flex items-start gap-3">
-                  <AlertTriangle size={18} className="text-amber-500 shrink-0 mt-0.5" />
-                  <p className="text-[11px] font-medium text-amber-800  leading-relaxed">
-                    Atenção: Este agendamento está fora do horário padrão. O horário deve ser inserido manualmente.
-                  </p>
+        {/* 1. HEADER FIXO (shrink-0) */}
+        <header className="shrink-0 px-4 pt-2.5 pb-3 border-b border-white/10 bg-[#0F1E35]">
+          <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-2.5" />
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {isEditing ? (
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                  <Edit3 size={16} />
                 </div>
-                
-                {isWithinRegularHours && (
-                  <div className="bg-red-50  border border-red-100  p-4 rounded-2xl flex items-start gap-3 animate-in fade-in slide-in-from-top-2">
-                    <XCircle size={18} className="text-red-500 shrink-0 mt-0.5" />
-                    <p className="text-[11px] font-bold text-red-800  leading-relaxed">
-                      Este horário está dentro do expediente normal. Por favor, use a grade principal para agendar neste horário.
-                    </p>
-                  </div>
-                )}
+              ) : isExceptional ? (
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                  <Zap size={16} className="fill-amber-400" />
+                </div>
+              ) : (
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                  <Calendar size={16} />
+                </div>
+              )}
+              <h2 className="text-base font-extrabold text-white tracking-tight truncate">
+                {isEditing
+                  ? 'Editar Agendamento'
+                  : isExceptional
+                  ? 'Agendamento Excepcional'
+                  : 'Novo Agendamento'}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-10 h-10 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
+              aria-label="Fechar"
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </header>
+
+        {/* 2. CORPO ROLÁVEL (flex-1 overflow-y-auto px-4 py-3 space-y-4) */}
+        <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4 overscroll-contain">
+            {/* Aviso de Agendamento Excepcional */}
+            {isExceptional && (
+              <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-400/30 flex items-start gap-2.5">
+                <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                <p className="text-xs font-medium text-amber-200 leading-snug">
+                  Encaixe fora do expediente padrão. Insira o horário manualmente.
+                </p>
               </div>
             )}
-            {/* Client Selection Section */}
-            <div className="relative space-y-4">
-              {!selectedCustomer && !isNewCustomer ? (
-                <div className="relative">
-                  <Input 
-                    label="Buscar ou adicionar cliente..." 
-                    value={searchTerm} 
-                    onChange={handleSearchChange}
-                    onPaste={handleSearchPaste}
-                    onFocus={() => setShowDropdown(true)}
-                    placeholder="Digite nome ou WhatsApp..."
-                    autoFocus
-                    icon={<Search size={18} className="text-title" />}
-                  />
-                  
-                  {showDropdown && (searchTerm.trim().length >= 2 || Boolean(searchError)) && (
-                    <div className="absolute top-full left-0 right-0 mt-2 bg-surface rounded-2xl shadow-2xl border border-title/30 overflow-hidden z-[300] animate-in fade-in slide-in-from-top-2">
-                      {searchError && (
-                        <div className="p-4 bg-red-500/10 border-b border-red-500/20 flex items-start gap-3">
-                          <AlertTriangle size={18} className="text-red-400 shrink-0 mt-0.5" />
-                          <p className="text-xs font-semibold text-red-300 leading-relaxed">
-                            {searchError}
-                          </p>
+
+            {/* SEÇÃO 1: PÍLULA RESUMO COMPACTA DE DATA E HORÁRIO (Colapsada por Padrão) */}
+            <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-sm shrink-0">📅</span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-white truncate">
+                      {formatCompactDateLabel(formData.date)}{' '}
+                      <span className="text-amber-400">
+                        • {formData.time ? `${formData.time} – ${computedEndTime}` : 'Escolha o horário'}
+                      </span>
+                    </p>
+                    <p className="text-[11px] text-slate-400 font-medium">
+                      Duração estimada: {effectiveDuration} min
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsDateTimeExpanded(prev => !prev)}
+                  className="min-h-[38px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-300 text-xs font-bold shrink-0 transition-colors"
+                >
+                  {isDateTimeExpanded ? 'Fechar' : 'Alterar'}
+                </button>
+              </div>
+
+              {/* Alerta em Tempo Real de Conflito de Duração Contínua (Anti-Overbooking) */}
+              {!isExceptional && formData.time && !isSelectedTimeAvailable && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-start gap-2">
+                  <AlertTriangle size={15} className="text-rose-400 shrink-0 mt-0.5" />
+                  <p className="text-[11px] font-semibold text-rose-200 leading-snug">
+                    O horário <strong>{formData.time}</strong> não possui <strong>{effectiveDuration} min</strong> livres contínuos (colide com outro cliente, bloqueio ou fim do expediente). Escolha outro horário abaixo.
+                  </p>
+                </div>
+              )}
+
+              {isExceptional && isWithinRegularHours && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-start gap-2">
+                  <XCircle size={15} className="text-rose-400 shrink-0 mt-0.5" />
+                  <p className="text-[11px] font-semibold text-rose-200 leading-snug">
+                    Este horário faz parte do expediente normal. Escolha um horário fora do expediente.
+                  </p>
+                </div>
+              )}
+
+              {/* Seletor Expandido: Data + Grade de Horários em 4 Colunas (Sem Scroll Horizontal) */}
+              {isDateTimeExpanded && (
+                <div className="pt-2 border-t border-white/10 space-y-3">
+                  <div>
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 block mb-1.5">
+                      Data do Atendimento
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="date"
+                        value={formData.date}
+                        min={getTodayString()}
+                        onChange={e => {
+                          setFormData(prev => ({ ...prev, date: e.target.value }));
+                          setSubmitError(null);
+                        }}
+                        className="w-full h-11 bg-white/5 border border-white/15 text-white rounded-xl px-3.5 pr-10 text-sm font-semibold focus:outline-none focus:border-amber-400 [&::-webkit-calendar-picker-indicator]:opacity-0 [&::-webkit-calendar-picker-indicator]:absolute [&::-webkit-calendar-picker-indicator]:inset-0 [&::-webkit-calendar-picker-indicator]:w-full [&::-webkit-calendar-picker-indicator]:cursor-pointer"
+                      />
+                      <Calendar
+                        size={16}
+                        className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+                      />
+                    </div>
+                  </div>
+
+                  {isExceptional ? (
+                    <div>
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 block mb-1.5">
+                        Horário Manual (Fora do Expediente)
+                      </label>
+                      <input
+                        type="time"
+                        value={formData.time}
+                        onChange={e => {
+                          setFormData(prev => ({ ...prev, time: e.target.value }));
+                          setSubmitError(null);
+                        }}
+                        className="w-full h-11 bg-white/5 border border-white/15 text-white rounded-xl px-3.5 text-sm font-bold focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                          Horários Disponíveis ({effectiveDuration} min)
+                        </label>
+                        <span className="text-[10px] text-slate-400 font-semibold">
+                          Toque para escolher
+                        </span>
+                      </div>
+
+                      {visibleTimeSlots.length === 0 ? (
+                        <div className="p-3 rounded-xl bg-white/5 border border-white/10 text-center text-xs text-slate-400 font-medium">
+                          Nenhum horário disponível nesta data.
                         </div>
-                      )}
-
-                      {filteredCustomers.length > 0 && (
-                        <div className="max-h-[200px] overflow-y-auto">
-                          {filteredCustomers.map(customer => (
-                            <button
-                              key={customer.phone}
-                              type="button"
-                              onClick={() => handleSelectCustomer(customer)}
-                              className="w-full flex items-center gap-3 py-2 px-3 hover:bg-primary/40 transition-colors border-b border-title/30 last:border-0"
-                            >
-                              <div className="w-10 h-10 rounded-full bg-surface/80 flex items-center justify-center overflow-hidden shrink-0 shadow-sm">
-                                {customer.avatar ? (
-                                  <img src={customer.avatar} alt={customer.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                                ) : (
-                                  <User size={20} className="text-secondary" />
-                                )}
-                              </div>
-                              <div className="flex-1 text-left min-w-0">
-                                <p className="text-sm font-semibold text-white truncate">{capitalizeName(customer.name)}</p>
-                                <p className="text-xs text-title">{formatPhone(customer.phone)}</p>
-                              </div>
-                            </button>
-                          ))}
+                      ) : (
+                        <div className="grid grid-cols-4 gap-2 max-h-48 overflow-y-auto pr-0.5">
+                          {visibleTimeSlots.map(slot => {
+                            const available = isSlotAvailableForDuration(slot, effectiveDuration);
+                            const isSelected = normalizeTime(formData.time) === normalizeTime(slot);
+                            return (
+                              <button
+                                key={slot}
+                                type="button"
+                                disabled={!available}
+                                onClick={() => {
+                                  setFormData(prev => ({ ...prev, time: slot }));
+                                  setSubmitError(null);
+                                  setIsDateTimeExpanded(false);
+                                }}
+                                className={`min-h-[42px] rounded-xl text-xs font-bold transition-all flex items-center justify-center ${
+                                  isSelected && available
+                                    ? 'bg-amber-500 text-slate-950 border border-amber-300 font-black shadow-md shadow-amber-500/20'
+                                    : !available
+                                    ? 'bg-white/[0.02] border border-white/5 text-slate-600 line-through opacity-45 cursor-not-allowed'
+                                    : 'bg-white/5 border border-white/10 text-slate-200 hover:bg-white/10 active:scale-95'
+                                }`}
+                              >
+                                {slot}
+                              </button>
+                            );
+                          })}
                         </div>
-                      )}
-
-                      {/* MODE: NAME */}
-                      {inputMode === 'name' && searchTerm.trim().length >= 2 && (
-                        <button
-                          type="button"
-                          onClick={handleCreateNewByName}
-                          className="w-full flex items-center gap-3 p-4 bg-surface/80 hover:bg-secondary/10 transition-colors text-secondary border-t border-title/20 first:border-t-0"
-                        >
-                          <div className="w-10 h-10 rounded-full bg-surface/80 flex items-center justify-center shrink-0">
-                            <UserPlus size={20} />
-                          </div>
-                          <div className="text-left">
-                            <p className="text-sm font-bold uppercase tracking-tight">Criar novo cliente</p>
-                            <p className="text-xs opacity-80">"{capitalizeName(searchTerm.trim())}"</p>
-                          </div>
-                        </button>
-                      )}
-
-                      {/* MODE: PHONE */}
-                      {inputMode === 'phone' && !searchError && (
-                        <>
-                          {searchTerm.replace(/\D/g, '').length > 0 && searchTerm.replace(/\D/g, '').length < 10 && filteredCustomers.length === 0 && (
-                            <div className="p-4 text-center">
-                              <p className="text-xs text-title leading-relaxed">
-                                Digite o telefone completo com DDD (10 ou 11 dígitos) para buscar ou cadastrar.
-                              </p>
-                            </div>
-                          )}
-
-                          {(searchTerm.replace(/\D/g, '').length === 10 || searchTerm.replace(/\D/g, '').length === 11) && filteredCustomers.length === 0 && (
-                            (() => {
-                              const digits = searchTerm.replace(/\D/g, '');
-                              const ddd = parseInt(digits.slice(0, 2), 10);
-                              const isValidDdd = !isNaN(ddd) && ddd >= 11 && ddd <= 99;
-
-                              if (!isValidDdd) {
-                                return (
-                                  <div className="p-4 text-center bg-red-500/10">
-                                    <p className="text-xs font-semibold text-red-300 leading-relaxed">
-                                      DDD inválido. Confira o número e tente novamente.
-                                    </p>
-                                  </div>
-                                );
-                              }
-
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={handleCreateNewByPhone}
-                                  className="w-full flex items-center gap-3 p-4 bg-surface/80 hover:bg-secondary/10 transition-colors text-secondary border-t border-title/20 first:border-t-0"
-                                >
-                                  <div className="w-10 h-10 rounded-full bg-surface/80 flex items-center justify-center shrink-0">
-                                    <UserPlus size={20} />
-                                  </div>
-                                  <div className="text-left">
-                                    <p className="text-sm font-bold uppercase tracking-tight">Criar novo cliente</p>
-                                    <p className="text-xs opacity-80">{formatPhone(digits)}</p>
-                                  </div>
-                                </button>
-                              );
-                            })()
-                          )}
-                        </>
                       )}
                     </div>
                   )}
                 </div>
-              ) : (
-                <div className={`p-4 rounded-2xl border transition-all flex flex-col sm:flex-row items-start sm:items-center gap-3 sm:gap-4 relative group bg-secondary/[0.12] border-secondary/25`}>
-                  <div className="flex items-center gap-3 w-full sm:w-auto">
-                    <div className="w-12 h-12 rounded-full bg-surface flex items-center justify-center overflow-hidden shrink-0 shadow-sm">
-                      {selectedCustomer?.avatar ? (
-                        <img src={selectedCustomer.avatar} alt={selectedCustomer.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                      ) : (
-                        <User size={24} className="text-secondary" />
-                      )}
-                    </div>
-                    <div className="sm:hidden flex-1 min-w-0">
-                      <p className="text-[10px] font-bold text-secondary uppercase tracking-widest mb-0.5">
-                        {selectedCustomer ? 'Cliente Selecionado' : 'Novo Cliente'}
-                      </p>
-                      {selectedCustomer && (
-                        <p className="text-xs text-title font-medium truncate">
-                          {formatPhone(selectedCustomer.phone)}
-                        </p>
-                      )}
-                    </div>
+              )}
+            </div>
+
+            {/* SEÇÃO 2: FLUXO RÁPIDO DE CLIENTE (Walk-in / Encaixe sem Fricção) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                  Cliente <span className="text-amber-400">*</span>
+                </label>
+                {!selectedCustomer && !isNewCustomer && (
+                  <button
+                    type="button"
+                    onClick={handleStartNewCustomer}
+                    className="text-xs font-bold text-amber-400 hover:text-amber-300 flex items-center gap-1 py-0.5 px-1.5 rounded-lg bg-amber-500/10 border border-amber-400/25 transition-colors"
+                  >
+                    <Plus size={13} strokeWidth={2.5} />
+                    <span>Criar novo cliente</span>
+                  </button>
+                )}
+              </div>
+
+              {!selectedCustomer && !isNewCustomer ? (
+                <div className="space-y-2">
+                  <div className="relative">
+                    <Search
+                      size={16}
+                      className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      value={searchTerm}
+                      onChange={handleSearchChange}
+                      onPaste={handleSearchPaste}
+                      onFocus={() => setShowDropdown(true)}
+                      placeholder="Buscar por nome ou WhatsApp..."
+                      className="w-full h-11 pl-10 pr-9 rounded-xl bg-white/5 border border-white/15 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-amber-400 transition-colors"
+                    />
+                    {searchTerm && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchTerm('');
+                          setSearchError(null);
+                        }}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-white/10 text-slate-300 flex items-center justify-center"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
                   </div>
 
-                  <div className="flex-1 w-full min-w-0 flex flex-col">
-                    <p className="hidden sm:block text-[10px] font-bold text-secondary uppercase tracking-widest mb-1 ml-1">
-                      {selectedCustomer ? 'Cliente Selecionado' : 'Novo Cliente'}
-                    </p>
-                    <div className="relative flex w-full">
-                      <input 
-                        value={formData.name}
-                        onChange={e => setFormData({...formData, name: e.target.value})}
-                        className="bg-primary/60 border border-white/10 px-3 h-10 rounded-xl text-base font-semibold text-white tracking-tight focus:ring-2 focus:ring-secondary outline-none flex-1 w-full min-w-0 shadow-sm transition-all"
-                        placeholder="Nome do Cliente"
-                      />
+                  {searchError && (
+                    <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center gap-2 text-xs text-rose-200 font-medium">
+                      <AlertTriangle size={14} className="text-rose-400 shrink-0" />
+                      <span>{searchError}</span>
                     </div>
-                    <div className="hidden sm:block mt-1 ml-1">
-                      {selectedCustomer && (
-                        <p className="text-xs text-title font-medium">
-                          {formatPhone(selectedCustomer.phone)}
-                        </p>
+                  )}
+
+                  {/* Lista inline de sugestões + botão sempre acessível de Criar novo cliente */}
+                  {showDropdown && (filteredCustomers.length > 0 || searchTerm.trim().length > 0) && (
+                    <div className="rounded-2xl bg-[#162844] border border-white/15 overflow-hidden divide-y divide-white/10 shadow-lg">
+                      {filteredCustomers.map(customer => (
+                        <button
+                          key={customer.id || customer.phone || customer.name}
+                          type="button"
+                          onClick={() => handleSelectCustomer(customer)}
+                          className="w-full min-h-[48px] px-3.5 py-2.5 flex items-center gap-3 hover:bg-white/10 transition-colors text-left"
+                        >
+                          <div className="w-9 h-9 rounded-full bg-amber-500/20 border border-amber-400/30 flex items-center justify-center overflow-hidden shrink-0 text-amber-300 font-bold text-xs">
+                            {customer.avatar ? (
+                              <img
+                                src={customer.avatar}
+                                alt={customer.name}
+                                className="w-full h-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : (
+                              getInitials(customer.name || 'C')
+                            )}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-bold text-white truncate">
+                              {capitalizeName(customer.name)}
+                            </p>
+                            <p className="text-xs text-slate-300 truncate">
+                              {customer.phone ? formatPhone(customer.phone) : 'Cliente sem telefone'}
+                            </p>
+                          </div>
+                          <span className="text-[11px] font-bold text-amber-400 shrink-0">
+                            Selecionar
+                          </span>
+                        </button>
+                      ))}
+
+                      <button
+                        type="button"
+                        onClick={handleStartNewCustomer}
+                        className="w-full min-h-[46px] px-3.5 py-2.5 flex items-center gap-2.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 transition-colors text-left"
+                      >
+                        <div className="w-8 h-8 rounded-xl bg-amber-500/20 flex items-center justify-center shrink-0">
+                          <UserPlus size={16} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-extrabold uppercase tracking-wide">
+                            + Criar novo cliente
+                          </p>
+                          {searchTerm.trim() && (
+                            <p className="text-[11px] text-amber-200/90 truncate">
+                              Usar &ldquo;{capitalizeName(searchTerm.trim())}&rdquo;
+                            </p>
+                          )}
+                        </div>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : selectedCustomer ? (
+                /* Card compacto do cliente selecionado */
+                <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-full bg-amber-500/25 border border-amber-400/40 flex items-center justify-center overflow-hidden shrink-0 text-amber-300 font-black text-xs">
+                      {selectedCustomer.avatar ? (
+                        <img
+                          src={selectedCustomer.avatar}
+                          alt={selectedCustomer.name}
+                          className="w-full h-full object-cover"
+                          referrerPolicy="no-referrer"
+                        />
+                      ) : (
+                        getInitials(selectedCustomer.name || 'C')
                       )}
                     </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-extrabold text-white truncate">
+                        {capitalizeName(formData.name)}
+                      </p>
+                      <p className="text-xs text-amber-200/90 truncate">
+                        {formData.phone ? formatPhone(formData.phone) : 'Sem WhatsApp cadastrado'}
+                      </p>
+                    </div>
                   </div>
-                  
-                  <button 
-                    type="button" 
+                  <button
+                    type="button"
                     onClick={clearSelectedCustomer}
-                    className="absolute top-3 right-3 sm:relative sm:top-0 sm:right-0 w-8 h-8 rounded-full bg-surface text-title hover:text-red-500 shadow-sm flex items-center justify-center transition-all hover:scale-110"
+                    className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 flex items-center justify-center shrink-0 transition-colors"
+                    aria-label="Trocar cliente"
                   >
                     <X size={16} />
                   </button>
                 </div>
-              )}
-
-              {isNewCustomer && (
-                <motion.div 
-                  initial={{ opacity: 0, y: -10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  className="space-y-4 pt-2"
-                >
-                  <div className="relative">
-                    <Input 
-                      label="WhatsApp do Novo Cliente" 
-                      value={formData.phone} 
-                      onChange={e => { 
-                        const raw = e.target.value;
-                        const digits = raw.replace(/\D/g, '');
-                        if (digits.length > 11) {
-                          const currentDigits = formData.phone.replace(/\D/g, '');
-                          if (currentDigits.length === 11) return;
-                        }
-                        setFormData({...formData, phone: formatPhone(digits)}); 
-                        setErrors(prev => ({...prev, phone: false})); 
-                        setShowErrorMsg(false); 
-                        setDuplicateCustomer(null);
-                      }}
-                      onPaste={e => {
-                        const text = e.clipboardData.getData('text');
-                        const digits = text.replace(/\D/g, '');
-                        if (digits.length > 11) {
-                          e.preventDefault();
-                          alert('O telefone informado possui mais de 11 dígitos. Confira o número antes de continuar.');
-                        }
-                      }}
-                      maxLength={18} 
-                      requiredField
-                      error={errors.phone}
-                      warning={!!duplicateCustomer}
-                      className={isDuplicateDetected ? 'animate-shake' : ''}
-                      placeholder="(00) 00000-0000"
-                    />
+              ) : (
+                /* Formulário enxuto de Novo Cliente (Walk-in / Balcão com WhatsApp Opcional e salvamento automático) */
+                <div className="p-3 rounded-2xl bg-white/[0.04] border border-white/15 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-amber-400 block leading-tight">
+                        Novo Cliente
+                      </span>
+                      <span className="text-[10px] text-slate-400 block leading-tight mt-0.5">
+                        Salvo automaticamente
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={clearSelectedCustomer}
+                      className="min-h-[34px] px-2.5 py-1 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-200 hover:text-white flex items-center gap-1 shrink-0 transition-colors"
+                    >
+                      <span>← Buscar existente</span>
+                    </button>
                   </div>
 
-                  {duplicateCustomer && (
-                    <div 
-                      ref={warningRef}
-                      className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-2xl space-y-3 animate-in fade-in slide-in-from-top-2"
-                    >
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle size={18} className="text-amber-400 shrink-0 mt-0.5" />
-                        <p className="text-xs text-amber-200 leading-tight">
-                          Já existe um cliente cadastrado com este WhatsApp: <strong>{capitalizeName(duplicateCustomer.name)}</strong>.
-                        </p>
-                      </div>
-                      <div className="flex gap-2">
-                        <button 
+                  <div className="space-y-2.5">
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                        Nome do cliente <span className="text-amber-400">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={formData.name}
+                        onChange={e => {
+                          setFormData(prev => ({ ...prev, name: e.target.value }));
+                          setSubmitError(null);
+                        }}
+                        placeholder="Ex: João Silva"
+                        autoFocus
+                        className="w-full h-11 px-3.5 rounded-xl bg-white/5 border border-white/15 text-sm font-semibold text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                        WhatsApp <span className="text-slate-400 font-normal">(opcional para encaixe/balcão)</span>
+                      </label>
+                      <input
+                        type="tel"
+                        value={formData.phone}
+                        onChange={handleNewCustomerPhoneChange}
+                        placeholder="(00) 00000-0000"
+                        maxLength={16}
+                        className="w-full h-11 px-3.5 rounded-xl bg-white/5 border border-white/15 text-sm font-semibold text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+
+                    {duplicateCustomer && (
+                      <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-bold text-amber-200 truncate">
+                            WhatsApp já cadastrado: {capitalizeName(duplicateCustomer.name)}
+                          </p>
+                          <p className="text-[10px] text-amber-300/80">
+                            Toque ao lado para vincular ao cliente existente
+                          </p>
+                        </div>
+                        <button
                           type="button"
                           onClick={() => handleSelectCustomer(duplicateCustomer)}
-                          className="flex-1 bg-secondary hover:bg-secondary/80 text-white text-xs font-bold py-2.5 px-3 rounded-xl transition-colors"
+                          className="min-h-[36px] px-3 rounded-lg bg-amber-500 text-slate-950 text-xs font-black shrink-0"
                         >
-                          Selecionar {capitalizeName(duplicateCustomer.name.split(' ')[0])}
-                        </button>
-                        <button 
-                          type="button"
-                          onClick={() => {
-                            setSaveToContacts(false);
-                            executeFinalSave(formData, isNewCustomer, false);
-                          }}
-                          className="flex-1 text-white/70 hover:text-white bg-white/10 hover:bg-white/15 text-xs font-bold py-2.5 px-3 rounded-xl transition-colors"
-                        >
-                          Continuar sem salvar
+                          Vincular
                         </button>
                       </div>
-                    </div>
-                  )}
-                  
-                  <label className="flex items-center gap-3 p-4 rounded-2xl bg-primary/40 cursor-pointer group transition-colors hover:bg-primary/40 :bg-surface">
-                    <div className="relative flex items-center">
-                      <input 
-                        type="checkbox" 
-                        checked={saveToContacts}
-                        onChange={e => setSaveToContacts(e.target.checked)}
-                        className="peer sr-only"
-                      />
-                      <div className="w-5 h-5 border-2 border-title/30 rounded-md peer-checked:bg-secondary peer-checked:border-secondary transition-all" />
-                      <Check size={14} className="absolute left-0.5 text-white opacity-0 peer-checked:opacity-100 transition-opacity" />
-                    </div>
-                    <span className="text-xs font-bold text-white uppercase tracking-tight">Salvar nos contatos</span>
-                  </label>
-                </motion.div>
-              )}
-            </div>
-            <div className="space-y-3">
-              <label className={`text-[10px] font-bold uppercase tracking-widest ml-1 flex items-center gap-1 ${errors.services ? 'text-red-500' : 'text-title '}`}>
-                Serviços
-                <span className="text-red-500">*</span>
-              </label>
-              <div className={`flex flex-wrap gap-2 p-1 rounded-2xl transition-all ${errors.services ? 'ring-2 ring-red-500 bg-red-50/50' : ''}`}>
-                {services.map(s => (
-                  <button key={s.id} type="button" onClick={() => toggleService(s.id)} className={`px-3 py-1.5 rounded-xl text-[10px] font-bold uppercase transition-all ${formData.serviceIds.includes(s.id) ? 'bg-secondary/20 border border-secondary/50 text-secondary' : 'bg-white/[0.08] border border-white/[0.12] text-white/70'}`}>{s.name}</button>
-                ))}
-              </div>
-              {errors.services && (
-                <div className="flex items-center gap-1 text-red-500 text-[10px] font-bold ml-1">
-                  <AlertTriangle size={12} />
-                  <span>Selecione pelo menos um serviço</span>
-                </div>
-              )}
-            </div>
-            
-            <div className="border-t border-white/[0.06] my-1" />
-
-            <div className="space-y-3">
-              <label className="text-[10px] font-bold uppercase tracking-widest ml-1 flex items-center gap-1 text-title ">
-                Data
-                <span className="text-red-500">*</span>
-              </label>
-              <div className="relative">
-                <input
-                  type="date"
-                  value={formData.date}
-                  min={getTodayString()}
-                  onChange={e => { setFormData({...formData, date: e.target.value, time: ''}); setShowErrorMsg(false); }} 
-                  className="w-full bg-white/[0.08] border border-white/[0.12] text-white rounded-2xl h-12 px-4 pr-10 text-sm font-medium [&::-webkit-calendar-picker-indicator]:opacity-0 [&::-webkit-calendar-picker-indicator]:absolute [&::-webkit-calendar-picker-indicator]:inset-0 [&::-webkit-calendar-picker-indicator]:w-full [&::-webkit-calendar-picker-indicator]:cursor-pointer"
-                />
-                <Calendar 
-                  size={16} 
-                  className="absolute right-4 top-1/2 -translate-y-1/2 text-white/40 pointer-events-none" 
-                />
-              </div>
-            </div>
-
-            <div className="border-t border-white/[0.06] my-1" />
-
-            {isExceptional ? (
-              <Input 
-                label="Horário (Manual)" 
-                type="time" 
-                value={formData.time} 
-                onChange={e => { setFormData({...formData, time: e.target.value}); setErrors(prev => ({...prev, time: false})); setShowErrorMsg(false); }} 
-                requiredField
-                error={errors.time}
-              />
-            ) : (
-              <div className="space-y-3">
-                <label className={`text-[10px] font-bold uppercase tracking-widest ml-1 flex items-center gap-1 ${errors.time ? 'text-red-500' : 'text-title '}`}>
-                  Horário
-                  <span className="text-red-500">*</span>
-                </label>
-                <div className={`overflow-x-auto flex gap-2 p-1 rounded-2xl transition-all ${errors.time ? 'ring-2 ring-red-500 bg-red-50/50' : ''}`}>
-                    {generatedSlots.map(slot => {
-                      const available = isSlotAvailable(slot);
-                      if (isSlotPast(slot)) return null;
-                      return (
-                        <button key={slot} type="button" disabled={!available} onClick={() => { setFormData({...formData, time: slot}); setErrors(prev => ({...prev, time: false})); setShowErrorMsg(false); }} className={`py-2 px-4 shrink-0 rounded-xl text-xs font-bold transition-all ${formData.time === slot ? 'bg-secondary text-white shadow-[0_0_0_2px_#1E1B4B,0_0_0_4px_#F99417]' : !available ? 'bg-primary/40 text-title border border-title/30' : 'bg-white/[0.08] border border-white/[0.12] text-white/70 active:bg-white/[0.14]'}`}>{slot}</button>
-                      );
-                    })}
-                </div>
-                {errors.time && (
-                  <div className="flex items-center gap-1 text-red-500 text-[10px] font-bold ml-1">
-                    <AlertTriangle size={12} />
-                    <span>Selecione um horário disponível</span>
+                    )}
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* SEÇÃO 3: SERVIÇOS COM PREÇO, DURAÇÃO E ALTO CONTRASTE (grid-cols-2 gap-2) */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                  Serviços <span className="text-amber-400">*</span>
+                </label>
+                {selectedServices.length > 0 && (
+                  <span className="text-xs font-extrabold text-emerald-400">
+                    {selectedServices.length} {selectedServices.length === 1 ? 'selecionado' : 'selecionados'} • {formatCurrency(totalPrice)}
+                  </span>
                 )}
               </div>
-            )}
+
+              <div className="grid grid-cols-2 gap-2">
+                {services.map(s => {
+                  const isSelected = formData.serviceIds.includes(s.id);
+                  const sDuration = s.duration || 30;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => toggleService(s.id)}
+                      className={`min-h-[56px] p-2.5 rounded-xl border text-left flex items-start justify-between gap-1.5 transition-all active:scale-[0.98] ${
+                        isSelected
+                          ? 'border-amber-400 bg-amber-500/20 text-white shadow-[0_0_14px_rgba(245,158,11,0.16)]'
+                          : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold text-white leading-tight line-clamp-1">
+                          {s.name}
+                        </p>
+                        <p className={`text-[11px] font-semibold mt-1 whitespace-nowrap ${
+                          isSelected ? 'text-amber-300' : 'text-slate-400'
+                        }`}>
+                          {sDuration} min • {formatCurrency(s.price)}
+                        </p>
+                      </div>
+                      <div
+                        className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5 transition-colors ${
+                          isSelected
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'border border-white/20 bg-white/5'
+                        }`}
+                      >
+                        {isSelected && <Check size={12} strokeWidth={3.5} />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* SEÇÃO 4: PROFISSIONAL EM PÍLULAS CLICÁVEIS (Sem <select> nativo) */}
             {isAdmin && activeStaffMembers.length > 1 && (
               <div className="space-y-2">
-                <label className="text-[10px] font-bold text-title uppercase tracking-widest ml-1 flex items-center gap-1">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 block">
                   Profissional
-                  <span className="text-red-500">*</span>
                 </label>
-                <div className="relative">
-                  <select
-                    value={formData.staffId}
-                    onChange={e => setFormData({ ...formData, staffId: e.target.value })}
-                    className="w-full px-4 py-3 rounded-2xl bg-primary/40 border-none text-white text-sm focus:outline-none focus:ring-1 focus:ring-[#F99417]"
-                  >
-                    {activeStaffMembers.map((s: any) => (
-                      <option key={s.id} value={s.id} className="bg-[#1E1B4B] text-white">{s.name}</option>
-                    ))}
-                  </select>
+                <div className={`grid gap-2 ${activeStaffMembers.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                  {activeStaffMembers.map((member: any) => {
+                    const isSelected = effectiveStaffId === member.id;
+                    const tenantOwnerId = activeTenant?.id || barberProfile?.id || session?.user?.id;
+                    const isOwner =
+                      member.role === 'admin' ||
+                      member.role === 'admin_owner' ||
+                      member.id === tenantOwnerId ||
+                      member.userId === tenantOwnerId;
+                    const memberPhoto =
+                      member.photo ||
+                      (member.id === currentStaff?.id ? currentStaff?.photo : undefined) ||
+                      (isOwner ? barberProfile?.photo : undefined);
+
+                    return (
+                      <button
+                        key={member.id}
+                        type="button"
+                        onClick={() => {
+                          setFormData(prev => ({ ...prev, staffId: member.id }));
+                          setSubmitError(null);
+                        }}
+                        className={`min-h-[44px] px-2.5 py-2 rounded-xl border flex items-center gap-2 text-left transition-all active:scale-[0.98] ${
+                          isSelected
+                            ? 'border-amber-400 bg-amber-500/20 text-white shadow-sm'
+                            : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                        }`}
+                      >
+                        <div className="w-7 h-7 rounded-lg overflow-hidden bg-white/10 flex items-center justify-center shrink-0 text-xs font-black text-white">
+                          {memberPhoto ? (
+                            <img
+                              src={memberPhoto}
+                              alt={member.name}
+                              className="w-full h-full object-cover"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            (member.name || 'P').charAt(0).toUpperCase()
+                          )}
+                        </div>
+                        <span className="text-xs font-bold truncate flex-1">
+                          {formatProfessionalShortName(member.name)}
+                        </span>
+                        {isSelected && (
+                          <Check size={13} strokeWidth={3} className="text-amber-400 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
-            <div className="space-y-2">
-              <label className="text-[10px] font-bold text-title  uppercase tracking-widest ml-1 flex items-center gap-1">
-                Observação
-                <span className="text-title  lowercase font-normal ml-1">(opcional)</span>
-              </label>
-              <textarea value={formData.observation} onChange={e => setFormData({...formData, observation: e.target.value})} className="w-full px-4 py-3 rounded-2xl bg-primary/40  border-none text-sm min-h-[80px] " />
+
+            {/* SEÇÃO 5: OBSERVAÇÃO SOB DEMANDA */}
+            <div>
+              {!showObservation && !formData.observation ? (
+                <button
+                  type="button"
+                  onClick={() => setShowObservation(true)}
+                  className="min-h-[40px] px-3 py-2 rounded-xl border border-dashed border-white/15 hover:border-white/30 text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors"
+                >
+                  <Plus size={14} />
+                  <span>Adicionar observação (opcional)</span>
+                </button>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                      Observação <span className="text-slate-400 font-normal lowercase">(opcional)</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFormData(prev => ({ ...prev, observation: '' }));
+                        setShowObservation(false);
+                      }}
+                      className="text-[11px] text-slate-400 hover:text-white"
+                    >
+                      Remover
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={formData.observation}
+                    onChange={e => setFormData(prev => ({ ...prev, observation: e.target.value }))}
+                    placeholder="Algum detalhe sobre o corte ou preferência..."
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white/5 border border-white/15 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400 resize-none"
+                  />
+                </div>
+              )}
             </div>
           </div>
-          
-          <footer className="px-6 pt-4 pb-2 shrink-0 bg-surface  sticky bottom-0 z-10">
-            {showErrorMsg && <p className="text-red-500 text-[13px] font-bold text-center mb-4">Preencha todos os campos obrigatórios</p>}
-            <Button 
-              type="submit" 
-              fullWidth 
-              disabled={isSubmitting || (isExceptional && isWithinRegularHours)}
-              className={`w-full h-14 bg-secondary rounded-2xl text-white font-black shadow-lg shadow-secondary/30 active:scale-[0.98] transition-transform uppercase tracking-widest text-sm px-4 disabled:opacity-50 duration-300 ${isButtonFlashing ? '!bg-amber-500 !shadow-amber-500/40' : ''}`}
+
+          {/* 3. RODAPÉ FIXO (shrink-0 p-4 border-t border-white/10 bg-[#0F1E35]) */}
+          <footer className="shrink-0 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-white/10 bg-[#0F1E35]">
+            {submitError && (
+              <p className="text-rose-400 text-xs font-bold text-center mb-2.5 leading-snug">
+                {submitError}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={!canSubmit}
+              className={`w-full min-h-[50px] px-4 rounded-2xl text-sm font-black tracking-tight flex items-center justify-center gap-2 transition-all ${
+                canSubmit
+                  ? 'bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-lg shadow-amber-500/25 active:scale-[0.98]'
+                  : 'bg-white/10 text-slate-300 border border-white/10 opacity-40 cursor-not-allowed'
+              }`}
             >
-              {isSubmitting ? 'Salvando...' : 'Agendar Atendimento'}
-            </Button>
+              {isSubmitting ? (
+                <span>Salvando...</span>
+              ) : canSubmit ? (
+                <span className="truncate">
+                  {isEditing ? 'Salvar alterações' : 'Confirmar'} • {formData.time}–{computedEndTime} • {formatCurrency(totalPrice)}
+                </span>
+              ) : formData.time && hasValidServices && !isSelectedTimeAvailable ? (
+                <span>Horário indisponível ({effectiveDuration} min)</span>
+              ) : (
+                <span>Selecione cliente e serviço</span>
+              )}
+            </button>
           </footer>
         </form>
       </motion.div>
     </div>
   );
-};
 
-const RescheduleModal: React.FC<{ 
-  appointment: Appointment; 
-  onClose: () => void;
-  onSuccess?: (msg: string) => void;
-}> = ({ appointment, onClose, onSuccess }) => {
-  useLockBodyScroll();
-  const { updateAppointment, appointments, weeklySchedule, services } = useStore();
-  const [newDate, setNewDate] = useState(appointment.date);
-  const [newTime, setNewTime] = useState(appointment.time);
-  const [observation, setObservation] = useState(appointment.observation || '');
-  const [errors, setErrors] = useState<{time?: boolean, services?: boolean}>({});
-  const [showErrorMsg, setShowErrorMsg] = useState(false);
-  
-  const initialServiceIds = useMemo(() => {
-    const aptServices = appointment.service.split(', ').map(s => s.trim());
-    return services.filter(s => aptServices.includes(s.name)).map(s => s.id);
-  }, [appointment.service, services]);
-
-  const [serviceIds, setServiceIds] = useState<string[]>(initialServiceIds);
-
-  const dayOfWeek = new Date(newDate + 'T12:00:00').getDay();
-  const dayConfig = weeklySchedule[dayOfWeek];
-  const generatedSlots = useMemo(() => dayConfig?.isOpen ? generateTimeSlots(dayConfig.start, dayConfig.end) : [], [dayConfig]);
-
-  const isSlotPast = (slot: string) => {
-    const today = getTodayString();
-    if (newDate < today) return true;
-    if (newDate > today) return false;
-    const [h, m] = slot.split(':').map(Number);
-    const now = new Date();
-    const slotDate = new Date();
-    slotDate.setHours(h, m, 0, 0);
-    return slotDate < now;
-  };
-
-  const toggleService = (id: string) => {
-    setServiceIds(prev => prev.includes(id) ? prev.filter(sid => sid !== id) : [...prev, id]);
-    setErrors(prev => ({...prev, services: false}));
-    setShowErrorMsg(false);
-  };
-
-  const selectedServices = services.filter(s => serviceIds.includes(s.id));
-  const totalPrice = selectedServices.reduce((sum, s) => sum + s.price, 0);
-  const totalDuration = selectedServices.reduce((sum, s) => sum + (s.duration || 15), 0);
-
-  const bookedSlots = useMemo(() => {
-    const booked: string[] = [];
-    appointments.filter(a => a.date === newDate && a.id !== appointment.id).forEach(a => {
-      const slots = getOccupiedSlots(a.time, a.duration || 15);
-      booked.push(...slots);
-    });
-    return booked;
-  }, [appointments, newDate, appointment.id]);
-
-  const isSlotAvailable = (slot: string) => {
-    if (bookedSlots.includes(slot)) return false;
-    const requiredSlots = getOccupiedSlots(slot, totalDuration);
-    return requiredSlots.every(s => generatedSlots.includes(s) && !bookedSlots.includes(s));
-  };
-
-  const handleConfirm = (e: React.FormEvent) => {
-    e.preventDefault();
-    const newErrors = {
-      time: !newTime,
-      services: serviceIds.length === 0
-    };
-    setErrors(newErrors);
-    if (newErrors.time || newErrors.services) {
-      setShowErrorMsg(true);
-      return;
-    }
-    updateAppointment(appointment.id, { 
-      date: newDate, 
-      time: newTime,
-      service: selectedServices.map(s => s.name).join(', '),
-      price: totalPrice,
-      duration: totalDuration,
-      observation: observation
-    });
-    onSuccess?.('Agendamento atualizado com sucesso!');
-    onClose();
-  };
-
-  return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-surface/40 backdrop-blur-md animate-in fade-in">
-      <div className="bg-surface  w-full max-w-[95%] sm:max-w-sm rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] relative border border-title/30 ">
-        <header className="p-6 border-b border-title/30  flex justify-between items-center shrink-0 bg-surface  sticky top-0 z-10">
-            <h2 className="text-lg font-bold text-white  uppercase tracking-tight">Editar Agendamento</h2>
-            <button onClick={onClose} className="w-10 h-10 rounded-full bg-primary/40  text-title flex items-center justify-center hover:bg-primary/40 :bg-surface transition-colors">
-              <X size={20} />
-            </button>
-        </header>
-        
-        <form onSubmit={handleConfirm} className="flex flex-col flex-1 overflow-hidden">
-          <div className="p-6 space-y-6 overflow-y-auto flex-1 min-h-0">
-            <div className="space-y-2">
-              <label className={`text-[10px] font-bold uppercase tracking-widest ml-1 flex items-center gap-1 ${errors.services ? 'text-red-500' : 'text-title '}`}>
-                Serviços
-                <span className="text-red-500">*</span>
-              </label>
-              <div className={`flex flex-wrap gap-2 p-1 rounded-2xl transition-all ${errors.services ? 'ring-2 ring-red-500 bg-red-50/50' : ''}`}>
-                {services.map(s => (
-                  <button key={s.id} type="button" onClick={() => toggleService(s.id)} className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase border transition-all ${serviceIds.includes(s.id) ? 'bg-secondary text-white border-secondary' : 'bg-surface  text-title border-title/30 '}`}>{s.name}</button>
-                ))}
-              </div>
-              {errors.services && (
-                <div className="flex items-center gap-1 text-red-500 text-[10px] font-bold ml-1">
-                  <AlertTriangle size={12} />
-                  <span>Selecione pelo menos um serviço</span>
-                </div>
-              )}
-            </div>
-            <Input 
-              label="Nova Data" 
-              type="date" 
-              value={newDate} 
-              min={getTodayString()} 
-              onChange={e => { setNewDate(e.target.value); setNewTime(''); setShowErrorMsg(false); }} 
-              requiredField
-            />
-            <div className="space-y-2">
-              <label className={`text-[10px] font-bold uppercase tracking-widest ml-1 flex items-center gap-1 ${errors.time ? 'text-red-500' : 'text-title '}`}>
-                Novo Horário
-                <span className="text-red-500">*</span>
-              </label>
-              <div className={`grid grid-cols-4 gap-2 p-1 rounded-2xl transition-all ${errors.time ? 'ring-2 ring-red-500 bg-red-50/50' : ''}`}>
-                  {generatedSlots.map(slot => {
-                    const available = isSlotAvailable(slot);
-                    if (isSlotPast(slot)) return null;
-                    return (
-                      <button key={slot} type="button" disabled={!available} onClick={() => { setNewTime(slot); setErrors(prev => ({...prev, time: false})); setShowErrorMsg(false); }} className={`py-2 rounded-xl text-xs font-bold transition-all border ${newTime === slot ? 'bg-secondary text-white border-secondary' : !available ? 'bg-primary/40  text-title  border-title/30 ' : 'bg-surface  text-white  border-title/30 '}`}>{slot}</button>
-                    );
-                  })}
-              </div>
-              {errors.time && (
-                <div className="flex items-center gap-1 text-red-500 text-[10px] font-bold ml-1">
-                  <AlertTriangle size={12} />
-                  <span>Selecione um horário disponível</span>
-                </div>
-              )}
-            </div>
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold text-title  uppercase tracking-widest ml-1 flex items-center gap-1">
-                Observação
-                <span className="text-title  lowercase font-normal ml-1">(opcional)</span>
-              </label>
-              <textarea value={observation} onChange={e => setObservation(e.target.value)} className="w-full px-4 py-3 rounded-2xl bg-primary/40  border-none text-sm min-h-[80px] " />
-            </div>
-          </div>
-          
-          <footer className="p-6 border-t border-title/30  shrink-0 bg-surface  sticky bottom-0 z-10 pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
-            {showErrorMsg && <p className="text-red-500 text-[13px] font-bold text-center mb-4">Preencha todos os campos obrigatórios</p>}
-            <Button type="submit" fullWidth className="h-14 font-black uppercase tracking-widest shadow-xl shadow-secondary/20">
-              Salvar Alterações
-            </Button>
-          </footer>
-        </form>
-      </div>
-    </div>
-  );
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };
 
 const MyBookingLink: React.FC<{ slug: string; shopName?: string }> = ({ slug, shopName }) => {
@@ -5598,7 +6468,7 @@ const CustomerDetail: React.FC<{
 
   const buscarDadosDoCliente = useCallback(async () => {
     if (!isSupabaseConfigured()) return;
-    
+
     setIsLoadingData(true);
     try {
       const result = await supabase.auth.getSession();
@@ -5606,109 +6476,119 @@ const CustomerDetail: React.FC<{
       if (!session) return;
 
       const ctx = await supabaseService.resolveTenantContext(session.user.id);
-      const barbershopId = ctx.barbershopId;
-      const normalizedCustomerPhone = normalizePhone(customer.phone) || customer.phone;
+      const barbershopId = ctx.barbershopId || undefined;
 
-      // Fetch history (completed and no-show appointments for this customer in this barbershop)
-      let aptQuery = supabase
-        .from('appointments')
-        .select('*')
-        .eq('phone', normalizedCustomerPhone)
-        .in('status', ['completed', 'no-show'])
-        .order('date', { ascending: false });
+      // 1. Buscar histórico de agendamentos (independente da busca de fotos)
+      try {
+        const fetchedAppointments = await supabaseService.getCustomerAppointments(customer.phone, barbershopId);
 
-      if (barbershopId) {
-        aptQuery = aptQuery.eq('barbershop_id', barbershopId);
-      } else {
-        const tenantId = await supabaseService.getTenantIdForUser(session.user.id);
-        const memberIds = await supabaseService.getTenantMemberIds(tenantId);
-        aptQuery = aptQuery.in('user_id', memberIds);
+        const actualCutCount = fetchedAppointments.filter(a => a.status === 'completed').length;
+        const actualNoShowCount = fetchedAppointments.filter(a => a.status === 'no-show').length;
+
+        if (actualCutCount !== customer.cutCount || actualNoShowCount !== (customer.noShowCount || 0)) {
+          updateCustomer(customer.phone, { cutCount: actualCutCount, noShowCount: actualNoShowCount });
+        }
+
+        const normalizedHistory = fetchedAppointments.map(apt => ({
+          date: apt.date,
+          time: apt.time,
+          service: apt.service,
+          price: apt.price,
+          status: apt.status
+        }));
+        setLocalHistory(normalizedHistory);
+      } catch (aptError) {
+        console.error("Erro ao buscar histórico de agendamentos do cliente:", aptError);
       }
 
-      const { data: appointmentsData, error: aptError } = await aptQuery;
-      if (aptError) throw aptError;
+      // 2. Buscar fotos do cliente (compatível com customer_id/photo_url e schema legado)
+      try {
+        const fetchedPhotos = await supabaseService.getCustomerPhotos({
+          customerId: customer.id,
+          customerPhone: customer.phone,
+          barbershopId
+        });
 
-      // Recalculate counts to ensure they match history
-      const actualCutCount = (appointmentsData || []).filter(a => a.status === 'completed').length;
-      const actualNoShowCount = (appointmentsData || []).filter(a => a.status === 'no-show').length;
+        setLocalPhotos(prev => {
+          // Mescla fotos do banco com eventuais fotos recém-adicionadas localmente ainda em sincronização
+          const seen = new Set<string>();
+          const merged: Array<{ url: string; description?: string; date: string }> = [];
 
-      if (actualCutCount !== customer.cutCount || actualNoShowCount !== (customer.noShowCount || 0)) {
-        updateCustomer(customer.phone, { cutCount: actualCutCount, noShowCount: actualNoShowCount });
+          const appendUnique = (list: Array<{ url: string; description?: string; date: string }>) => {
+            for (const p of list) {
+              if (!p?.url) continue;
+              const key = `${p.url.slice(0, 120)}_${p.date || ''}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                merged.push(p);
+              }
+            }
+          };
+
+          appendUnique(fetchedPhotos);
+          appendUnique(customer.photos || []);
+          if (fetchedPhotos.length === 0) {
+            appendUnique(prev);
+          }
+
+          return merged;
+        });
+      } catch (photoError) {
+        console.error("Erro ao buscar fotos do cliente:", photoError);
       }
-
-      // Fetch photos for this customer in this barbershop
-      let photoQuery = supabase
-        .from('customer_photos')
-        .select('*')
-        .eq('customer_phone', normalizedCustomerPhone)
-        .order('date', { ascending: false });
-
-      if (barbershopId) {
-        photoQuery = photoQuery.eq('barbershop_id', barbershopId);
-      } else {
-        const tenantId = await supabaseService.getTenantIdForUser(session.user.id);
-        const memberIds = await supabaseService.getTenantMemberIds(tenantId);
-        photoQuery = photoQuery.in('user_id', memberIds);
-      }
-
-      const { data: photosData, error: photoError } = await photoQuery;
-      if (photoError) throw photoError;
-
-      // Normalize and set history
-      const normalizedHistory = (appointmentsData || []).map(apt => ({
-        date: apt.date.substring(0, 10),
-        time: apt.time.substring(0, 5),
-        service: apt.status === 'no-show' ? 'Falta registrada' : apt.service,
-        price: apt.status === 'no-show' ? 0 : Number(apt.price),
-        status: apt.status
-      }));
-      setLocalHistory(normalizedHistory);
-
-      // Normalize and set photos
-      const normalizedPhotos = (photosData || []).map(p => ({
-        url: p.url,
-        description: p.description || '',
-        date: p.date.substring(0, 10)
-      }));
-      setLocalPhotos(normalizedPhotos);
     } catch (error) {
       console.error("Erro ao buscar dados do cliente:", error);
     } finally {
       setIsLoadingData(false);
     }
-  }, [customer.phone]);
+  }, [customer.id, customer.phone]);
 
   useEffect(() => {
+    setLocalPhotos(customer.photos || []);
+    setLocalHistory(customer.history || []);
     buscarDadosDoCliente();
   }, [customer.phone, buscarDadosDoCliente]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
-      const compressedBase64 = await compressImage(e.target.files[0]);
-      setTempPhoto(compressedBase64);
-      setShowDescription(true);
+      try {
+        const compressedBase64 = await compressImage(e.target.files[0]);
+        setTempPhoto(compressedBase64);
+        setShowDescription(true);
+      } catch (err) {
+        console.error("Erro ao processar foto do cliente:", err);
+      } finally {
+        e.target.value = '';
+      }
     }
   };
 
-  const handleConfirmPhoto = (description: string) => {
+  const handleConfirmPhoto = async (description: string) => {
     if (tempPhoto) {
+      const photoBase64 = tempPhoto;
+      setTempPhoto(null);
+      setShowDescription(false);
+
       if (photoType === 'avatar') {
-        updateCustomerAvatar(customer.phone, tempPhoto);
+        updateCustomerAvatar(customer.phone, photoBase64);
         onSuccess?.('Avatar atualizado!');
       } else {
         // Update local state immediately for real-time feel
         const newPhoto = {
-          url: tempPhoto,
+          url: photoBase64,
           description: description || '',
           date: new Date().toISOString().substring(0, 10)
         };
         setLocalPhotos(prev => [newPhoto, ...prev]);
-        
-        updateCustomerPhoto(customer.phone, tempPhoto, description);
-        onSuccess?.('Foto adicionada ao histórico!');
+
+        try {
+          await updateCustomerPhoto(customer.phone, photoBase64, description);
+          onSuccess?.('Foto adicionada ao histórico!');
+        } catch (err) {
+          console.error('[CustomerDetailView] Erro ao salvar foto no servidor:', err);
+          onSuccess?.('Foto adicionada localmente, mas houve erro ao sincronizar.');
+        }
       }
-      setTempPhoto(null);
-      setShowDescription(false);
     }
   };
 
@@ -5746,7 +6626,7 @@ const CustomerDetail: React.FC<{
   };
   const [showNoShows, setShowNoShows] = useState(false);
   
-  const appointmentsData = localHistory.filter(h => h.status === 'completed');
+  const appointmentsData = localHistory.filter(h => h.status !== 'no-show');
   const lastVisit = appointmentsData.length > 0 ? formatDate(appointmentsData[0].date) : null;
   const totalRevenue = appointmentsData.reduce((sum, h) => sum + (h.price || 0), 0);
 

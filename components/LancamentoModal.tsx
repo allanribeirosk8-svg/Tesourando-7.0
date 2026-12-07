@@ -38,7 +38,8 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
 }) => {
   const { addTransaction, staff, userRole, session } = useStore();
   const isAdmin = userRole === 'admin_owner' || userRole === 'admin';
-  const activeStaff = staff.filter(s => s.status === 'active');
+  const activeStaff = staff.filter(s => s.status !== 'inactive');
+  const isSoloMode = activeStaff.length <= 1;
   const currentStaff = staff.find(s => s.userId === session?.user?.id || s.id === session?.user?.id);
   
   const [type, setType] = useState<'income' | 'expense'>(() => isAdmin ? defaultType : 'income');
@@ -297,7 +298,7 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
                 type="text"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="Ex: Pagamento de energia / Comissão adiantada"
+                placeholder={isSoloMode ? 'Ex: Conta de luz, insumos, aluguel...' : 'Ex: Pagamento de energia / Comissão adiantada'}
                 className={`w-full h-[46px] px-4 rounded-xl border-none ${
                     isDarkMode ? 'bg-[#1A1A1A] text-white placeholder-[#4B5563]' : 'bg-[#F4F7FB] text-slate-800 placeholder-[#9CA3AF]'
                 } focus:outline-none focus:ring-2 focus:ring-[#2898D8]/50`}

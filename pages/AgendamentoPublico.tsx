@@ -156,6 +156,7 @@ export default function AgendamentoPublico() {
   const dateSectionRef = useRef<HTMLDivElement | null>(null);
   const timeSectionRef = useRef<HTMLDivElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const scrollToDateOnBackRef = useRef<boolean>(false);
 
   const [clientName, setClientName] = useState('');
   const [clientPhone, setClientPhone] = useState('');
@@ -175,8 +176,15 @@ export default function AgendamentoPublico() {
   const [isCancellingBooking, setIsCancellingBooking] = useState(false);
   const [cancelNoticeMessage, setCancelNoticeMessage] = useState('');
 
-  // Reset scroll to the very top whenever step changes
+  // Reset scroll to the very top whenever step changes (or scroll to Date/Time section if triggered via "Trocar horário")
   useEffect(() => {
+    if (step === 1 && scrollToDateOnBackRef.current) {
+      scrollToDateOnBackRef.current = false;
+      setTimeout(() => {
+        dateSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 80);
+      return;
+    }
     if (step === 1 || step === 4 || step === 5) {
       window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
       document.documentElement.scrollTop = 0;
@@ -950,8 +958,9 @@ export default function AgendamentoPublico() {
     if (!selectedDate || !profile || selectedServices.length === 0) return;
 
     let cancelled = false;
+    setDateLoading(true);
+    setAvailableSlots([]);
     async function loadSlots() {
-      setDateLoading(true);
       try {
         const { slots } = await computeAvailableSlotsForDate(selectedDate);
         if (cancelled) return;
@@ -1039,6 +1048,10 @@ export default function AgendamentoPublico() {
 
       // Fallback direto para o próximo dia aberto da agenda se a varredura não retornar slots imediatamente
       if (firstOpenFallback) {
+        if (firstOpenFallback.dateStr !== selectedDate) {
+          setDateLoading(true);
+          setAvailableSlots([]);
+        }
         setSelectedDate(firstOpenFallback.dateStr);
         setSelectedTime('');
         setWeekOffset(
@@ -1052,7 +1065,12 @@ export default function AgendamentoPublico() {
           0,
           Math.round((nextDay.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
         );
-        setSelectedDate(formatYMDLocal(nextDay));
+        const nextDayStr = formatYMDLocal(nextDay);
+        if (nextDayStr !== selectedDate) {
+          setDateLoading(true);
+          setAvailableSlots([]);
+        }
+        setSelectedDate(nextDayStr);
         setSelectedTime('');
         setWeekOffset(Math.min(MAX_WEEK_OFFSET, Math.floor(diffFromToday / 7)));
       }
@@ -1061,16 +1079,11 @@ export default function AgendamentoPublico() {
     }
   };
 
-  // Toggle service selection inline & scroll smoothly when selecting the first service
+  // Toggle service selection inline without jumping the page automatically
   const toggleService = (service: Service) => {
     setSelectedServices((prev) => {
       const exists = prev.some((s) => s.id === service.id);
       const next = exists ? prev.filter((s) => s.id !== service.id) : [...prev, service];
-      if (prev.length === 0 && next.length === 1) {
-        setTimeout(() => {
-          dateSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 150);
-      }
       if (next.length === 0) {
         setSelectedTime('');
       }
@@ -1527,26 +1540,56 @@ export default function AgendamentoPublico() {
 
         createdAppointmentId = insertedApt?.id || String(Date.now());
 
-        // 4. Create Operational Notification for the Barbershop
+        // 4. Create Operational Notification for the Barbershop (if trigger didn't already create it)
+        const formattedShortDate = selectedDate.split('-').reverse().slice(0, 2).join('/');
+        const notifDataPayload = {
+          appointment_id: createdAppointmentId,
+          date: selectedDate,
+          time: selectedTime,
+          client_name: cleanName,
+          client_phone: phoneDigits,
+          staff_id: finalStaffId,
+          staff_name: finalStaffName,
+          service_name: serviceNamesLabel,
+          price: totalPrice,
+        };
         supabase
           .from('notifications')
-          .insert({
-            barbershop_id: targetBarbershopId,
-            user_id: profile!.id,
-            type: 'new_appointment',
-            title: '📅 Novo agendamento!',
-            body: `${cleanName} agendou ${serviceNamesLabel} às ${selectedTime} (${finalStaffName})`,
-            data: {
-              appointment_id: createdAppointmentId,
-              client_name: cleanName,
-              service: serviceNamesLabel,
-              date: selectedDate,
-              time: selectedTime,
-              staff_name: finalStaffName,
-            },
-            read: false,
+          .select('id, data, type')
+          .eq('barbershop_id', targetBarbershopId)
+          .gte('created_at', new Date(Date.now() - 10000).toISOString())
+          .limit(5)
+          .then(async ({ data: existingRows }) => {
+            const alreadyNotified = (existingRows || []).some(
+              (r: any) =>
+                (r.data?.appointment_id === createdAppointmentId ||
+                  r.data?.appointmentId === createdAppointmentId) &&
+                ['new_appointment', 'appointment_created', 'appointment_confirmed'].includes(r.type)
+            );
+            if (!alreadyNotified) {
+              const { error: nErr } = await supabase.from('notifications').insert({
+                barbershop_id: targetBarbershopId,
+                staff_id: finalStaffId,
+                user_id: profile!.id,
+                type: 'new_appointment',
+                title: '📅 Novo agendamento!',
+                body: `${cleanName} agendou ${serviceNamesLabel} para ${formattedShortDate} às ${selectedTime} (${finalStaffName})`,
+                data: notifDataPayload,
+                read: false,
+              });
+              if (nErr && String(nErr.message || '').includes('staff_id')) {
+                await supabase.from('notifications').insert({
+                  barbershop_id: targetBarbershopId,
+                  user_id: profile!.id,
+                  type: 'new_appointment',
+                  title: '📅 Novo agendamento!',
+                  body: `${cleanName} agendou ${serviceNamesLabel} para ${formattedShortDate} às ${selectedTime} (${finalStaffName})`,
+                  data: notifDataPayload,
+                  read: false,
+                });
+              }
+            }
           })
-          .then(() => {})
           .catch(() => {});
       }
 
@@ -1617,18 +1660,105 @@ export default function AgendamentoPublico() {
         bookingToCancel.id &&
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(bookingToCancel.id);
 
+      let cancelledAptRow: any = null;
+
       if (isUuid) {
-        await supabase
+        const { data: updatedRow } = await supabase
           .from('appointments')
           .update({ status: 'cancelled' })
-          .eq('id', bookingToCancel.id!);
+          .eq('id', bookingToCancel.id!)
+          .select('id, barbershop_id, staff_id, client_name, phone, service, price, date, time')
+          .maybeSingle();
+        cancelledAptRow = updatedRow;
       } else if (targetShopId) {
-        await supabase
+        const { data: updatedRow } = await supabase
           .from('appointments')
           .update({ status: 'cancelled' })
           .eq('barbershop_id', targetShopId)
           .eq('date', bookingToCancel.date)
-          .eq('time', `${bookingToCancel.time.substring(0, 5)}:00`);
+          .eq('time', `${bookingToCancel.time.substring(0, 5)}:00`)
+          .select('id, barbershop_id, staff_id, client_name, phone, service, price, date, time')
+          .maybeSingle();
+        cancelledAptRow = updatedRow;
+      }
+
+      // Garantir que a notificação de cancelamento exista caso a trigger SQL ainda não esteja ativa no banco remoto
+      if (targetShopId) {
+        try {
+          const aptId = cancelledAptRow?.id || bookingToCancel.id || '';
+          const cancelDate = String(cancelledAptRow?.date || bookingToCancel.date).substring(0, 10);
+          const cancelTime = String(cancelledAptRow?.time || bookingToCancel.time).substring(0, 5);
+          const cancelShortDate = cancelDate.split('-').reverse().slice(0, 2).join('/');
+          const cancelClientName = cancelledAptRow?.client_name || clientName.trim() || 'Cliente';
+          const cancelPhone =
+            cancelledAptRow?.phone ||
+            (bookingToCancel.clientPhone || clientPhone || '').replace(/\D/g, '');
+          const cancelService =
+            cancelledAptRow?.service || serviceNamesLabel || 'o atendimento';
+          const cancelStaffId = cancelledAptRow?.staff_id || selectedStaff?.id || null;
+          const cancelStaffName =
+            (cancelStaffId && staff.find((s) => s.id === cancelStaffId)?.name) ||
+            assignedStaffName ||
+            selectedStaff?.name ||
+            null;
+
+          const { data: recentNotifs } = await supabase
+            .from('notifications')
+            .select('id, type, data')
+            .eq('barbershop_id', targetShopId)
+            .eq('type', 'appointment_cancelled')
+            .gte('created_at', new Date(Date.now() - 10000).toISOString())
+            .limit(5);
+
+          const alreadyHasCancelNotif = (recentNotifs || []).some((r: any) => {
+            if (aptId && (r.data?.appointment_id === aptId || r.data?.appointmentId === aptId)) {
+              return true;
+            }
+            return r.data?.date === cancelDate && r.data?.time === cancelTime;
+          });
+
+          if (!alreadyHasCancelNotif) {
+            const cancelDataPayload = {
+              appointment_id: aptId || undefined,
+              date: cancelDate,
+              time: cancelTime,
+              client_name: cancelClientName,
+              client_phone: cancelPhone,
+              staff_id: cancelStaffId,
+              staff_name: cancelStaffName,
+              service_name: cancelService,
+              price: cancelledAptRow?.price ?? totalPrice,
+            };
+            const cancelBody = `${cancelClientName} cancelou ${cancelService} do dia ${cancelShortDate} às ${cancelTime}${
+              cancelStaffName ? ` (${cancelStaffName})` : ''
+            }`;
+
+            const { error: insErr } = await supabase.from('notifications').insert({
+              barbershop_id: targetShopId,
+              staff_id: cancelStaffId,
+              user_id: profile?.id || targetShopId,
+              type: 'appointment_cancelled',
+              title: '⚠️ Agendamento cancelado',
+              body: cancelBody,
+              data: cancelDataPayload,
+              read: false,
+            });
+
+            if (insErr && String(insErr.message || '').includes('staff_id')) {
+              await supabase.from('notifications').insert({
+                barbershop_id: targetShopId,
+                user_id: profile?.id || targetShopId,
+                type: 'appointment_cancelled',
+                title: '⚠️ Agendamento cancelado',
+                body: cancelBody,
+                data: cancelDataPayload,
+                read: false,
+              });
+            }
+          }
+        } catch {
+          // Ignorar erro silenciosamente caso a trigger já tenha processado
+        }
       }
 
       // Remove from localStorage
@@ -1793,27 +1923,37 @@ export default function AgendamentoPublico() {
       {/* HEADER DE NAVEGAÇÃO FIXO NO TOPO QUANDO ESTIVER NO PASSO 2 (step === 4) */}
       {step === 4 && (
         <div className="sticky top-0 z-30 bg-[#0F1E35]/95 backdrop-blur-md border-b border-white/10">
-          <div className="max-w-[480px] mx-auto w-full py-3 px-4 flex items-center justify-between gap-3">
+          <div className="max-w-[480px] mx-auto w-full py-2.5 px-4 flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => {
+                scrollToDateOnBackRef.current = false;
                 setErrorMessage('');
                 setStep(1);
               }}
-              className="flex items-center gap-2 text-sm font-bold text-white bg-white/10 hover:bg-white/15 px-3.5 py-2 rounded-xl transition-colors cursor-pointer"
+              className="flex items-center gap-2 text-sm font-bold text-white bg-white/10 hover:bg-white/15 px-3.5 py-2 rounded-xl transition-colors cursor-pointer shrink-0"
             >
               <ArrowLeft className="w-4 h-4 text-amber-400" />
               <span>Voltar</span>
             </button>
 
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-400 truncate">
-              Confirmar Reserva • Passo 2 de 2
-            </span>
+            <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-300 whitespace-nowrap">
+                Confirmar Reserva
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-[#F59E0B]/15 border border-[#F59E0B]/30 text-[11px] font-black text-[#F59E0B] whitespace-nowrap">
+                2/2
+              </span>
+            </div>
           </div>
         </div>
       )}
 
-      <div className="max-w-[480px] mx-auto w-full px-4 pt-4 pb-32">
+      <div
+        className={`max-w-[480px] mx-auto w-full px-4 ${
+          step === 1 ? 'pt-4 pb-28' : 'pt-3 pb-4'
+        }`}
+      >
         {/* Aviso caso um agendamento tenha acabado de ser cancelado */}
         {cancelNoticeMessage && (
           <div className="mb-4 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center justify-between gap-2">
@@ -1923,6 +2063,10 @@ export default function AgendamentoPublico() {
                   <button
                     type="button"
                     onClick={() => {
+                      if (selectedStaff !== null) {
+                        setDateLoading(true);
+                        setAvailableSlots([]);
+                      }
                       setSelectedStaff(null);
                       setSelectedTime('');
                     }}
@@ -1957,6 +2101,10 @@ export default function AgendamentoPublico() {
                         key={s.id}
                         type="button"
                         onClick={() => {
+                          if (selectedStaff?.id !== s.id) {
+                            setDateLoading(true);
+                            setAvailableSlots([]);
+                          }
                           setSelectedStaff(s);
                           setSelectedTime('');
                         }}
@@ -2087,6 +2235,10 @@ export default function AgendamentoPublico() {
                         onClick={() => {
                           setWeekOffset(0);
                           const openDate = findFirstOpenDate(schedule);
+                          if (openDate !== selectedDate) {
+                            setDateLoading(true);
+                            setAvailableSlots([]);
+                          }
                           setSelectedDate(openDate);
                           setSelectedTime('');
                         }}
@@ -2195,6 +2347,10 @@ export default function AgendamentoPublico() {
                               type="button"
                               disabled={isDisabled}
                               onClick={() => {
+                                if (dateStr !== selectedDate) {
+                                  setDateLoading(true);
+                                  setAvailableSlots([]);
+                                }
                                 setSelectedDate(dateStr);
                                 setSelectedTime('');
                               }}
@@ -2382,21 +2538,15 @@ export default function AgendamentoPublico() {
                             <button
                               type="button"
                               onClick={() => setShowIntermediateSlots((prev) => !prev)}
-                              className="mt-3 w-full py-2 px-3 rounded-xl bg-[#162642]/80 hover:bg-[#162642] border border-white/10 text-xs font-bold text-slate-300 hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                              className="mt-3 w-full py-2 px-3 rounded-xl bg-[#162642]/80 hover:bg-[#162642] border border-white/10 text-xs font-bold text-slate-300 hover:text-white flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
                             >
                               {showIntermediateSlots ? (
-                                <>
-                                  <span>Mostrar apenas horários principais (30 em 30 min)</span>
-                                  <ChevronUp size={14} className="text-[#F59E0B]" />
-                                </>
+                                <span>Mostrar menos horários ▴</span>
                               ) : (
-                                <>
-                                  <span>
-                                    Mostrar horários intermediários de 15 em 15 min (+{hiddenCount}{' '}
-                                    {hiddenCount === 1 ? 'horário' : 'horários'})
-                                  </span>
-                                  <ChevronDown size={14} className="text-[#F59E0B]" />
-                                </>
+                                <span>
+                                  + Ver mais {hiddenCount}{' '}
+                                  {hiddenCount === 1 ? 'horário' : 'horários'} (de 15 em 15 min) ▾
+                                </span>
                               )}
                             </button>
                           )}
@@ -2418,29 +2568,30 @@ export default function AgendamentoPublico() {
 
         {/* 2. PASSO 2 (step === 4): IDENTIFICAÇÃO EXPRESS COM MEMÓRIA */}
         {step === 4 && (
-          <div className="space-y-4 animate-in fade-in slide-in-from-right-4 duration-200">
+          <div className="space-y-3 animate-in fade-in slide-in-from-right-4 duration-200">
             {/* 1. Card de Resumo Estilo "Ticket / Ingresso" no Topo */}
             <div className="bg-[#162642] rounded-2xl border border-white/12 overflow-hidden shadow-[0_8px_28px_rgba(0,0,0,0.32)]">
-              <div className="px-4 py-3 bg-white/[0.03] border-b border-white/10 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Sparkles size={14} className="text-[#F59E0B]" />
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-white">
+              <div className="px-3.5 py-2.5 bg-white/[0.03] border-b border-white/10 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Sparkles size={14} className="text-[#F59E0B] shrink-0" />
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-white truncate">
                     Resumo da Reserva
                   </span>
                 </div>
                 <button
                   type="button"
                   onClick={() => {
+                    scrollToDateOnBackRef.current = true;
                     setErrorMessage('');
                     setStep(1);
                   }}
-                  className="px-2.5 py-1 rounded-lg bg-[#0F1E35] border border-white/10 text-xs font-bold text-[#F59E0B] hover:border-[#F59E0B]/40 transition-colors cursor-pointer"
+                  className="px-2.5 py-1 rounded-lg bg-[#0F1E35] border border-white/10 text-xs font-bold text-[#F59E0B] hover:border-[#F59E0B]/40 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
                 >
-                  Editar / Alterar
+                  Trocar horário
                 </button>
               </div>
 
-              <div className="p-4 space-y-2.5 text-xs">
+              <div className="p-3.5 space-y-2 text-xs">
                 <div className="flex items-start justify-between gap-3">
                   <span className="text-slate-400 font-semibold shrink-0">Serviço(s)</span>
                   <span className="text-white font-bold text-right">{serviceNamesLabel}</span>
@@ -2475,7 +2626,7 @@ export default function AgendamentoPublico() {
             <form
               id="booking-form"
               onSubmit={submitAppointment}
-              className="bg-[#162642] rounded-2xl border border-white/10 p-4 space-y-3.5"
+              className="bg-[#162642] rounded-2xl border border-white/10 p-3.5 space-y-3"
             >
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-extrabold text-white uppercase tracking-wider shrink-0">
@@ -2507,7 +2658,7 @@ export default function AgendamentoPublico() {
                 )}
               </div>
 
-              <div className="space-y-3">
+              <div className="space-y-2.5">
                 <div>
                   <label className="block text-xs font-bold text-slate-300 mb-1">
                     Seu nome *
@@ -2523,7 +2674,7 @@ export default function AgendamentoPublico() {
                       placeholder="Como gosta de ser chamado"
                       value={clientName}
                       onChange={handleNameChange}
-                      className="w-full bg-[#0F1E35] border border-white/15 focus:border-[#F59E0B] rounded-xl h-12 pl-10 pr-4 text-sm text-white placeholder:text-slate-500 font-semibold outline-none transition-colors"
+                      className="w-full bg-[#0F1E35] border border-white/15 focus:border-[#F59E0B] rounded-xl h-11 pl-10 pr-4 text-sm text-white placeholder:text-slate-500 font-semibold outline-none transition-colors"
                       required
                     />
                   </div>
@@ -2543,7 +2694,7 @@ export default function AgendamentoPublico() {
                       placeholder="(11) 99999-9999"
                       value={clientPhone}
                       onChange={handlePhoneChange}
-                      className="w-full bg-[#0F1E35] border border-white/15 focus:border-[#F59E0B] rounded-xl h-12 pl-10 pr-4 text-sm text-white placeholder:text-slate-500 font-semibold outline-none transition-colors"
+                      className="w-full bg-[#0F1E35] border border-white/15 focus:border-[#F59E0B] rounded-xl h-11 pl-10 pr-4 text-sm text-white placeholder:text-slate-500 font-semibold outline-none transition-colors"
                       required
                     />
                   </div>
@@ -2554,21 +2705,21 @@ export default function AgendamentoPublico() {
                     Observação (opcional)
                   </label>
                   <div className="relative">
-                    <MessageSquare size={16} className="absolute left-3.5 top-3 text-slate-400" />
+                    <MessageSquare size={16} className="absolute left-3.5 top-2.5 text-slate-400" />
                     <textarea
                       placeholder="Ex: Degradê na zero, barba desenhada..."
                       value={observation}
                       onChange={(e) => setObservation(e.target.value)}
                       maxLength={200}
                       rows={2}
-                      className="w-full bg-[#0F1E35] border border-white/15 focus:border-[#F59E0B] rounded-xl p-3 pl-10 text-sm text-white placeholder:text-slate-500 font-medium outline-none resize-none transition-colors"
+                      className="w-full bg-[#0F1E35] border border-white/15 focus:border-[#F59E0B] rounded-xl p-2.5 pl-10 text-sm text-white placeholder:text-slate-500 font-medium outline-none resize-none transition-colors"
                     />
                   </div>
                 </div>
               </div>
 
               {errorMessage && (
-                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs font-bold text-center">
+                <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs font-bold text-center">
                   {errorMessage}
                 </div>
               )}
@@ -2576,7 +2727,7 @@ export default function AgendamentoPublico() {
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full h-12 py-3.5 px-4 rounded-xl bg-[#F59E0B] hover:bg-[#F59E0B]/90 text-[#0F1E35] font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#F59E0B]/25 active:scale-[0.99] transition-all cursor-pointer disabled:opacity-50"
+                className="w-full h-12 py-3 px-4 rounded-xl bg-[#F59E0B] hover:bg-[#F59E0B]/90 text-[#0F1E35] font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#F59E0B]/25 active:scale-[0.99] transition-all cursor-pointer disabled:opacity-50"
               >
                 {isSubmitting ? (
                   <>
@@ -2596,21 +2747,21 @@ export default function AgendamentoPublico() {
 
         {/* 4. PASSO 3 (step === 5): TELA DE SUCESSO VERDADEIRA E ACIONÁVEL */}
         {step === 5 && (
-          <div className="animate-in zoom-in-95 duration-300 py-4 flex flex-col items-center text-center">
-            <div className="w-20 h-20 bg-emerald-500/15 rounded-full flex items-center justify-center mb-4 border border-emerald-500/30">
-              <div className="w-14 h-14 bg-emerald-500 rounded-full flex items-center justify-center text-[#0F1E35] shadow-[0_0_24px_rgba(16,185,129,0.4)]">
-                <Check size={32} strokeWidth={3} />
+          <div className="animate-in zoom-in-95 duration-300 pt-[50px] pb-1 flex flex-col items-center text-center">
+            <div className="w-16 h-16 bg-emerald-500/15 rounded-full flex items-center justify-center mb-2.5 border border-emerald-500/30">
+              <div className="w-12 h-12 bg-emerald-500 rounded-full flex items-center justify-center text-[#0F1E35] shadow-[0_0_24px_rgba(16,185,129,0.4)]">
+                <Check size={28} strokeWidth={3} />
               </div>
             </div>
 
-            <h1 className="text-2xl font-black text-white">Agendamento Confirmado!</h1>
-            <p className="text-slate-300 text-sm mt-1 mb-5">
+            <h1 className="text-xl font-black text-white">Agendamento Confirmado!</h1>
+            <p className="text-slate-300 text-xs mt-0.5 mb-3.5">
               Seu horário foi reservado na agenda do estabelecimento.
             </p>
 
             {/* Comprovante Completo */}
-            <div className="w-full bg-[#162642] p-5 rounded-2xl border border-white/12 mb-6 text-left space-y-3 shadow-[0_8px_28px_rgba(0,0,0,0.3)]">
-              <div className="flex items-center justify-between pb-3 border-b border-white/10">
+            <div className="w-full bg-[#162642] p-4 rounded-2xl border border-white/12 mb-3.5 text-left space-y-2.5 shadow-[0_8px_28px_rgba(0,0,0,0.3)]">
+              <div className="flex items-center justify-between pb-2.5 border-b border-white/10">
                 <div>
                   <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                     Data e Horário
@@ -2658,9 +2809,9 @@ export default function AgendamentoPublico() {
               )}
 
               {/* Ação secundária discreta para Cancelar / Desmarcar com confirmação em 2 cliques */}
-              <div className="pt-3 border-t border-white/10">
+              <div className="pt-2.5 border-t border-white/10">
                 {confirmCancelBookingId === (lastCreatedBookingId || 'current') ? (
-                  <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 space-y-2.5 text-center">
+                  <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 space-y-2 text-center">
                     <p className="text-xs font-bold text-rose-200">
                       Tem certeza que deseja desmarcar este agendamento?
                     </p>
@@ -2713,7 +2864,7 @@ export default function AgendamentoPublico() {
             </div>
 
             {/* Botões de Ação Pós-Agendamento */}
-            <div className="space-y-3 w-full">
+            <div className="space-y-2.5 w-full">
               <button
                 type="button"
                 onClick={() => {
@@ -2728,7 +2879,7 @@ export default function AgendamentoPublico() {
                   });
                   window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
                 }}
-                className="w-full h-12 py-3.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#0F1E35] font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 active:scale-[0.99] transition-all cursor-pointer"
+                className="w-full h-11 py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#0F1E35] font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 active:scale-[0.99] transition-all cursor-pointer"
               >
                 <Send size={16} className="shrink-0" />
                 <span className="whitespace-nowrap truncate">Enviar comprovante no WhatsApp</span>
@@ -2747,7 +2898,7 @@ export default function AgendamentoPublico() {
                   });
                   window.open(calendarUrl, '_blank', 'noopener,noreferrer');
                 }}
-                className="w-full h-12 py-3.5 px-4 bg-[#162642] border border-white/12 rounded-xl text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-white/5 active:scale-[0.99] transition-all cursor-pointer"
+                className="w-full h-11 py-3 px-4 bg-[#162642] border border-white/12 rounded-xl text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-white/5 active:scale-[0.99] transition-all cursor-pointer"
               >
                 <span className="whitespace-nowrap truncate">📅 Adicionar ao Google Agenda</span>
               </button>
@@ -2755,13 +2906,14 @@ export default function AgendamentoPublico() {
               <button
                 type="button"
                 onClick={() => {
+                  scrollToDateOnBackRef.current = false;
                   setStep(1);
                   setSelectedServices(services.length === 1 ? [services[0]] : []);
                   setSelectedTime('');
                   setObservation('');
                   setErrorMessage('');
                 }}
-                className="w-full h-12 py-3.5 px-4 bg-transparent border border-white/20 rounded-xl text-slate-300 hover:text-white text-sm font-bold flex items-center justify-center hover:bg-white/5 active:scale-[0.99] transition-all cursor-pointer"
+                className="w-full h-11 py-3 px-4 bg-transparent border border-white/20 rounded-xl text-slate-300 hover:text-white text-sm font-bold flex items-center justify-center hover:bg-white/5 active:scale-[0.99] transition-all cursor-pointer"
               >
                 Fazer outro agendamento
               </button>
@@ -2957,6 +3109,10 @@ export default function AgendamentoPublico() {
                         type="button"
                         disabled={isDisabled}
                         onClick={() => {
+                          if (dateStr !== selectedDate) {
+                            setDateLoading(true);
+                            setAvailableSlots([]);
+                          }
                           setSelectedDate(dateStr);
                           setSelectedTime('');
                           setShowCalendarModal(false);

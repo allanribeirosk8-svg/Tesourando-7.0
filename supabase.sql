@@ -100,6 +100,7 @@ ALTER TABLE public.barbershops ADD COLUMN IF NOT EXISTS logo text;
 ALTER TABLE public.barbershops ADD COLUMN IF NOT EXISTS description text;
 ALTER TABLE public.barbershops ADD COLUMN IF NOT EXISTS instagram text;
 ALTER TABLE public.barbershops ADD COLUMN IF NOT EXISTS website text;
+ALTER TABLE public.barbershops ADD COLUMN IF NOT EXISTS financial_goals jsonb DEFAULT '{}'::jsonb;
 ALTER TABLE public.barbershops ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
 DROP TRIGGER IF EXISTS trg_barbershops_updated_at ON public.barbershops;
@@ -317,6 +318,7 @@ CREATE TABLE IF NOT EXISTS public.transactions (
 CREATE TABLE IF NOT EXISTS public.notifications (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   barbershop_id uuid NOT NULL REFERENCES public.barbershops(id) ON DELETE CASCADE,
+  staff_id uuid REFERENCES public.staff_profiles(id) ON DELETE CASCADE,
   user_id uuid,
   type text NOT NULL,
   title text NOT NULL,
@@ -365,6 +367,7 @@ CREATE INDEX IF NOT EXISTS idx_blocked_slots_staff ON public.blocked_slots(staff
 CREATE INDEX IF NOT EXISTS idx_unblocked_slots_tenant_date ON public.unblocked_slots(barbershop_id, date);
 CREATE INDEX IF NOT EXISTS idx_unblocked_slots_staff ON public.unblocked_slots(staff_id);
 CREATE INDEX IF NOT EXISTS idx_member_permissions_tenant_user ON public.member_permissions(barbershop_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_barbershop_staff_created ON public.notifications(barbershop_id, staff_id, created_at DESC);
 
 -- Índice específico de suporte ao bloqueio atômico contra double-booking
 CREATE INDEX IF NOT EXISTS appointments_booking_conflict_idx
@@ -869,9 +872,10 @@ CREATE POLICY "notifications_select" ON public.notifications
   );
 
 CREATE POLICY "notifications_insert" ON public.notifications
-  FOR INSERT TO authenticated
+  FOR INSERT TO anon, authenticated
   WITH CHECK (
     barbershop_id IN (SELECT public.get_user_barbershop_ids())
+    OR EXISTS (SELECT 1 FROM public.barbershops b WHERE b.id = barbershop_id)
   );
 
 CREATE POLICY "notifications_update" ON public.notifications
@@ -887,7 +891,8 @@ CREATE POLICY "notifications_update" ON public.notifications
 CREATE POLICY "notifications_delete" ON public.notifications
   FOR DELETE TO authenticated
   USING (
-    barbershop_id IN (SELECT public.get_admin_barbershop_ids())
+    barbershop_id IN (SELECT public.get_user_barbershop_ids())
+    OR barbershop_id IN (SELECT public.get_admin_barbershop_ids())
     OR user_id = auth.uid()
   );
 
@@ -2176,6 +2181,7 @@ BEGIN
   BEGIN
     INSERT INTO public.notifications (
       barbershop_id,
+      staff_id,
       user_id,
       type,
       title,
@@ -2184,11 +2190,23 @@ BEGIN
       read
     ) VALUES (
       v_barbershop_id,
+      v_target_staff_id,
       v_owner_id,
       'new_appointment',
-      '📅 Novo agendamento online!',
-      v_clean_name || ' agendou ' || v_service_names || ' às ' || to_char(p_time, 'HH24:MI'),
-      jsonb_build_object('appointment_id', v_new_appointment_id, 'date', p_date, 'time', to_char(p_time, 'HH24:MI'), 'client_name', v_clean_name),
+      '📅 Novo agendamento!',
+      v_clean_name || ' agendou ' || v_service_names || ' para ' || to_char(p_date, 'DD/MM') || ' às ' || to_char(p_time, 'HH24:MI') ||
+        CASE WHEN v_staff_name IS NOT NULL AND btrim(v_staff_name) <> '' THEN ' (' || v_staff_name || ')' ELSE '' END,
+      jsonb_build_object(
+        'appointment_id', v_new_appointment_id,
+        'date', to_char(p_date, 'YYYY-MM-DD'),
+        'time', to_char(p_time, 'HH24:MI'),
+        'client_name', v_clean_name,
+        'client_phone', v_clean_phone,
+        'staff_id', v_target_staff_id,
+        'staff_name', v_staff_name,
+        'service_name', v_service_names,
+        'price', v_total_price
+      ),
       false
     );
   EXCEPTION WHEN OTHERS THEN
@@ -2210,3 +2228,142 @@ $$;
 
 REVOKE ALL ON FUNCTION public.process_public_booking_atomic(text, text, text, uuid[], uuid, date, time, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.process_public_booking_atomic(text, text, text, uuid[], uuid, date, time, text) TO service_role;
+
+-- 14. Trigger Automática de Eventos de Agendamento (INSERT e UPDATE de Cancelamento)
+CREATE OR REPLACE FUNCTION public.fn_notify_appointment_events()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_owner_id UUID;
+  v_staff_user_id UUID;
+  v_staff_name TEXT;
+  v_target_user_id UUID;
+  v_service_name TEXT;
+  v_time_str TEXT;
+  v_date_fmt TEXT;
+  v_date_iso TEXT;
+  v_payload JSONB;
+BEGIN
+  IF NEW.barbershop_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT b.owner_id INTO v_owner_id
+  FROM public.barbershops b
+  WHERE b.id = NEW.barbershop_id
+  LIMIT 1;
+
+  IF NEW.staff_id IS NOT NULL THEN
+    SELECT sp.user_id, sp.name
+    INTO v_staff_user_id, v_staff_name
+    FROM public.staff_profiles sp
+    WHERE sp.id = NEW.staff_id
+    LIMIT 1;
+  END IF;
+
+  v_target_user_id := COALESCE(v_staff_user_id, v_owner_id, NEW.user_id);
+  v_service_name := COALESCE(NULLIF(btrim(NEW.service), ''), 'Atendimento');
+  v_time_str := substring(NEW.time::text from 1 for 5);
+  v_date_fmt := to_char(NEW.date::date, 'DD/MM');
+  v_date_iso := to_char(NEW.date::date, 'YYYY-MM-DD');
+
+  v_payload := jsonb_build_object(
+    'appointment_id', NEW.id,
+    'date', v_date_iso,
+    'time', v_time_str,
+    'client_name', NEW.client_name,
+    'client_phone', NEW.phone,
+    'staff_id', NEW.staff_id,
+    'staff_name', v_staff_name,
+    'service_name', v_service_name,
+    'price', NEW.price
+  );
+
+  IF TG_OP = 'INSERT' THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.notifications n
+      WHERE n.barbershop_id = NEW.barbershop_id
+        AND (
+          n.data->>'appointment_id' = NEW.id::text
+          OR n.data->>'appointmentId' = NEW.id::text
+        )
+        AND n.type IN ('new_appointment', 'appointment_created', 'appointment_confirmed')
+        AND n.created_at >= (now() - interval '10 seconds')
+    ) THEN
+      INSERT INTO public.notifications (
+        barbershop_id,
+        staff_id,
+        user_id,
+        type,
+        title,
+        body,
+        data,
+        read
+      ) VALUES (
+        NEW.barbershop_id,
+        NEW.staff_id,
+        v_target_user_id,
+        'new_appointment',
+        '📅 Novo agendamento!',
+        NEW.client_name || ' agendou ' || v_service_name || ' para ' || v_date_fmt || ' às ' || v_time_str ||
+          CASE WHEN v_staff_name IS NOT NULL AND btrim(v_staff_name) <> '' THEN ' (' || v_staff_name || ')' ELSE '' END,
+        v_payload,
+        false
+      );
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' AND OLD.status IS DISTINCT FROM 'cancelled' AND NEW.status = 'cancelled' THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.notifications n
+      WHERE n.barbershop_id = NEW.barbershop_id
+        AND (
+          n.data->>'appointment_id' = NEW.id::text
+          OR n.data->>'appointmentId' = NEW.id::text
+        )
+        AND n.type = 'appointment_cancelled'
+        AND n.created_at >= (now() - interval '10 seconds')
+    ) THEN
+      INSERT INTO public.notifications (
+        barbershop_id,
+        staff_id,
+        user_id,
+        type,
+        title,
+        body,
+        data,
+        read
+      ) VALUES (
+        NEW.barbershop_id,
+        NEW.staff_id,
+        v_target_user_id,
+        'appointment_cancelled',
+        '⚠️ Agendamento cancelado',
+        NEW.client_name || ' cancelou ' || v_service_name || ' do dia ' || v_date_fmt || ' às ' || v_time_str ||
+          CASE WHEN v_staff_name IS NOT NULL AND btrim(v_staff_name) <> '' THEN ' (' || v_staff_name || ')' ELSE '' END,
+        v_payload,
+        false
+      );
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  RETURN NEW;
+EXCEPTION WHEN OTHERS THEN
+  RAISE NOTICE '[fn_notify_appointment_events] Aviso: %', SQLERRM;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_appointment_events ON public.appointments;
+CREATE TRIGGER trg_notify_appointment_events
+  AFTER INSERT OR UPDATE OF status ON public.appointments
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fn_notify_appointment_events();
+

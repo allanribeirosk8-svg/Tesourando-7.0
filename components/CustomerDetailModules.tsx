@@ -170,35 +170,19 @@ export const ClientPhotosGallery: React.FC<ClientPhotosGalleryProps> = ({
       }
 
       const ctx = await supabaseService.resolveTenantContext(session.user.id);
-      const barbershopId = ctx.barbershopId;
-      const normalizedPhoneStr = normalizePhone(customerPhone) || customerPhone;
+      const barbershopId = ctx.barbershopId || undefined;
 
-      let photoQuery = supabase
-        .from('customer_photos')
-        .select('*')
-        .eq('customer_phone', normalizedPhoneStr)
-        .order('date', { ascending: false })
-        .range(currentOffset, currentOffset + LIMIT - 1);
+      const allPhotos = await supabaseService.getCustomerPhotos({
+        customerPhone,
+        barbershopId
+      });
 
-      if (barbershopId) {
-        photoQuery = photoQuery.eq('barbershop_id', barbershopId);
-      } else {
-        photoQuery = photoQuery.eq('user_id', session.user.id);
-      }
+      const sourcePhotos = allPhotos.length > 0 ? allPhotos : localPhotos;
+      const pageSlice = sourcePhotos.slice(currentOffset, currentOffset + LIMIT);
 
-      const { data, error } = await photoQuery;
-
-      if (error) throw error;
-
-      const normalized = (data || []).map(p => ({
-        url: p.url,
-        description: p.description || '',
-        date: p.date.substring(0, 10)
-      }));
-
-      setPhotos(prev => reset ? normalized : [...prev, ...normalized]);
+      setPhotos(prev => reset ? pageSlice : [...prev, ...pageSlice]);
       setOffset(currentOffset + LIMIT);
-      setHasMore(normalized.length === LIMIT);
+      setHasMore(currentOffset + LIMIT < sourcePhotos.length);
     } catch (err) {
       console.error("Erro ao carregar galeria paginada:", err);
       // Fallback para os dados locais em caso de falha de rede
@@ -518,28 +502,24 @@ export const ClientHistoryFull: React.FC<ClientHistoryFullProps> = ({
         return;
       }
 
-      const { data, error } = await supabase
-        .from('appointments')
-        .select('*')
-        .eq('user_id', session.user.id)
-        .eq('phone', customerPhone)
-        .in('status', ['completed', 'no-show'])
-        .order('date', { ascending: false })
-        .range(currentOffset, currentOffset + LIMIT - 1);
+      const ctx = await supabaseService.resolveTenantContext(session.user.id);
+      const barbershopId = ctx.barbershopId || undefined;
 
-      if (error) throw error;
-
-      const normalized = (data || []).map(apt => ({
-        date: apt.date.substring(0, 10),
-        time: apt.time.substring(0, 5),
-        service: apt.status === 'no-show' ? 'Falta registrada' : apt.service,
-        price: apt.status === 'no-show' ? 0 : Number(apt.price),
+      const allAppointments = await supabaseService.getCustomerAppointments(customerPhone, barbershopId);
+      const normalizedAll = allAppointments.map(apt => ({
+        date: apt.date,
+        time: apt.time,
+        service: apt.service,
+        price: apt.price,
         status: apt.status
       }));
 
-      setHistory(prev => reset ? normalized : [...prev, ...normalized]);
+      const sourceHistory = normalizedAll.length > 0 ? normalizedAll : localHistory;
+      const pageSlice = sourceHistory.slice(currentOffset, currentOffset + LIMIT);
+
+      setHistory(prev => reset ? pageSlice : [...prev, ...pageSlice]);
       setOffset(currentOffset + LIMIT);
-      setHasMore(normalized.length === LIMIT);
+      setHasMore(currentOffset + LIMIT < sourceHistory.length);
     } catch (err) {
       console.error("Erro ao carregar histórico paginado:", err);
       if (reset) {

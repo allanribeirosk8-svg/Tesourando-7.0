@@ -329,7 +329,7 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
       await supabaseService.ensureOwnerMembership(barbershopId, userId);
 
       // 5. Garantir staff_profile real do owner via RPC SECURITY DEFINER
-      await supabaseService.ensureOwnerStaffProfile(barbershopId);
+      const ownerStaff = await supabaseService.ensureOwnerStaffProfile(barbershopId);
 
       // 6. Salvar serviços da barbearia (com barbershop_id real)
       await supabase
@@ -356,13 +356,22 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
         }
       }
 
-      // 7. Salvar horários do salão com barbershop_id explícito
+      // 7. Salvar horários do salão com barbershop_id explícito (e sincronizar disponibilidade do proprietário)
       const dayMap: Record<number, string> = { 0: 'DOM', 1: 'SEG', 2: 'TER', 3: 'QUA', 4: 'QUI', 5: 'SEX', 6: 'SAB' };
+      const ownerAvailabilityPayload: Array<{
+        staffId: string;
+        dayOfWeek: number;
+        startTime: string;
+        endTime: string;
+        breaks: string[];
+        isOpen: boolean;
+      }> = [];
+
       for (let day = 0; day <= 6; day++) {
         const dayKey = dayMap[day];
         const daySched = schedule[dayKey];
         const breaks: string[] = [];
-        if (daySched.breakStart && daySched.breakEnd) {
+        if (daySched.enabled && daySched.breakStart && daySched.breakEnd) {
           breaks.push(...generateBreakSlots(daySched.breakStart, daySched.breakEnd));
         }
 
@@ -376,6 +385,25 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
           },
           barbershopId
         );
+
+        if (ownerStaff?.id) {
+          ownerAvailabilityPayload.push({
+            staffId: ownerStaff.id,
+            dayOfWeek: day,
+            startTime: daySched.open,
+            endTime: daySched.close,
+            breaks,
+            isOpen: daySched.enabled
+          });
+        }
+      }
+
+      if (ownerAvailabilityPayload.length > 0) {
+        try {
+          await supabaseService.saveStaffAvailability(ownerAvailabilityPayload);
+        } catch (availErr) {
+          console.warn('[ONBOARDING] Aviso ao sincronizar staff_availability do proprietário:', availErr);
+        }
       }
 
       // 8. Forçar onboarding_seen no banco se necessário
@@ -422,14 +450,41 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
     setLocalServices(localServices.map(s => s.id === id ? { ...s, [field]: value } : s));
   };
 
-  const updateScheduleDay = (dayKey: string, field: keyof DaySchedule, value: string | boolean | null) => {
-    setSchedule(prev => ({
-      ...prev,
-      [dayKey]: {
-        ...prev[dayKey],
-        [field]: value
+  const WIZARD_TIME_OPTIONS = React.useMemo(() => {
+    const opts: string[] = [];
+    for (let h = 0; h < 24; h++) {
+      for (let m = 0; m < 60; m += 15) {
+        opts.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
       }
-    }));
+    }
+    return opts;
+  }, []);
+
+  const getTimeOptionsWithValue = (currentVal?: string | null) => {
+    if (!currentVal || WIZARD_TIME_OPTIONS.includes(currentVal)) {
+      return WIZARD_TIME_OPTIONS;
+    }
+    return [...WIZARD_TIME_OPTIONS, currentVal].sort();
+  };
+
+  const updateScheduleDay = (dayKey: string, field: keyof DaySchedule, value: string | boolean | null) => {
+    setSchedule(prev => {
+      const current = prev[dayKey];
+      const next: DaySchedule = {
+        ...current,
+        [field]: value
+      };
+
+      if (field === 'enabled' && value === false) {
+        next.breakStart = null;
+        next.breakEnd = null;
+      }
+
+      return {
+        ...prev,
+        [dayKey]: next
+      };
+    });
   };
 
   const copyMondayToWeekdays = () => {
@@ -444,25 +499,18 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
   };
 
   const togglePauseDay = (dayKey: string) => {
-    const currentSched = schedule[dayKey];
-    const hasPause = Boolean(currentSched.breakStart && currentSched.breakEnd);
-    if (hasPause) {
-      updateScheduleDay(dayKey, 'breakStart', null);
-      updateScheduleDay(dayKey, 'breakEnd', null);
-    } else {
-      updateScheduleDay(dayKey, 'breakStart', '12:00');
-      updateScheduleDay(dayKey, 'breakEnd', '14:00');
-    }
-  };
-
-  const openTimePicker = (e: React.MouseEvent<HTMLInputElement>) => {
-    try {
-      if ('showPicker' in e.currentTarget) {
-        (e.currentTarget as any).showPicker();
-      }
-    } catch {
-      // Ignora e deixa o foco nativo do navegador agir
-    }
+    setSchedule(prev => {
+      const currentSched = prev[dayKey];
+      const hasPause = Boolean(currentSched.breakStart && currentSched.breakEnd);
+      return {
+        ...prev,
+        [dayKey]: {
+          ...currentSched,
+          breakStart: hasPause ? null : '12:00',
+          breakEnd: hasPause ? null : '14:00'
+        }
+      };
+    });
   };
 
   return (
@@ -906,32 +954,34 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
                                     {sched.enabled ? (
                                       <div className="flex items-center gap-1 bg-[#F9FAFB] p-0.5 rounded-[7px] border border-[#E5E7EB] transition-all">
                                         {/* Hora Inicial */}
-                                        <div className="relative flex items-center justify-center bg-white border border-[#E5E7EB] hover:border-[#F5A623] rounded-[6px] w-[50px] sm:w-[56px] h-[28px] cursor-pointer shadow-2xs">
-                                          <span className="text-[12px] sm:text-[13px] font-bold text-[#111827] select-none pointer-events-none tracking-tight">
-                                            {sched.open || '--:--'}
-                                          </span>
-                                          <input
-                                            type="time"
-                                            value={sched.open}
-                                            onChange={(e) => updateScheduleDay(dayKey, 'open', e.target.value)}
-                                            className="absolute inset-0 opacity-0 w-full h-full cursor-pointer z-10"
-                                          />
-                                        </div>
+                                        <select
+                                          aria-label={`Abertura ${DAY_LABELS[dayKey]}`}
+                                          value={sched.open || '09:00'}
+                                          onChange={(e) => updateScheduleDay(dayKey, 'open', e.target.value)}
+                                          className="bg-white border border-[#E5E7EB] hover:border-[#F5A623] focus:border-[#F5A623] focus:outline-none rounded-[6px] w-[58px] sm:w-[64px] h-[32px] text-[12px] sm:text-[13px] font-bold text-[#111827] text-center tracking-tight cursor-pointer shadow-2xs appearance-none px-1"
+                                        >
+                                          {getTimeOptionsWithValue(sched.open).map((t) => (
+                                            <option key={t} value={t}>
+                                              {t}
+                                            </option>
+                                          ))}
+                                        </select>
 
                                         <span className="text-[#9CA3AF] text-[10px] font-semibold select-none px-0.5">às</span>
 
                                         {/* Hora Final */}
-                                        <div className="relative flex items-center justify-center bg-white border border-[#E5E7EB] hover:border-[#F5A623] rounded-[6px] w-[50px] sm:w-[56px] h-[28px] cursor-pointer shadow-2xs">
-                                          <span className="text-[12px] sm:text-[13px] font-bold text-[#111827] select-none pointer-events-none tracking-tight">
-                                            {sched.close || '--:--'}
-                                          </span>
-                                          <input
-                                            type="time"
-                                            value={sched.close}
-                                            onChange={(e) => updateScheduleDay(dayKey, 'close', e.target.value)}
-                                            className="absolute inset-0 opacity-0 w-full h-full cursor-pointer z-10"
-                                          />
-                                        </div>
+                                        <select
+                                          aria-label={`Fechamento ${DAY_LABELS[dayKey]}`}
+                                          value={sched.close || '18:00'}
+                                          onChange={(e) => updateScheduleDay(dayKey, 'close', e.target.value)}
+                                          className="bg-white border border-[#E5E7EB] hover:border-[#F5A623] focus:border-[#F5A623] focus:outline-none rounded-[6px] w-[58px] sm:w-[64px] h-[32px] text-[12px] sm:text-[13px] font-bold text-[#111827] text-center tracking-tight cursor-pointer shadow-2xs appearance-none px-1"
+                                        >
+                                          {getTimeOptionsWithValue(sched.close).map((t) => (
+                                            <option key={t} value={t}>
+                                              {t}
+                                            </option>
+                                          ))}
+                                        </select>
                                       </div>
                                     ) : (
                                       <span className="text-[11px] font-medium text-[#9CA3AF] px-1 select-none">
@@ -942,15 +992,8 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
                                     {/* Toggle Dia */}
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        const newEnabled = !sched.enabled;
-                                        updateScheduleDay(dayKey, 'enabled', newEnabled);
-                                        if (!newEnabled) {
-                                          updateScheduleDay(dayKey, 'breakStart', null);
-                                          updateScheduleDay(dayKey, 'breakEnd', null);
-                                        }
-                                      }}
-                                      className="w-[30px] flex justify-center shrink-0 cursor-pointer"
+                                      onClick={() => updateScheduleDay(dayKey, 'enabled', !sched.enabled)}
+                                      className="w-[34px] h-[32px] flex items-center justify-center shrink-0 cursor-pointer"
                                       title={sched.enabled ? `Desativar ${DAY_LABELS[dayKey]}` : `Ativar ${DAY_LABELS[dayKey]}`}
                                     >
                                       <div className={`w-[30px] h-[18px] rounded-full p-[2px] transition-colors relative ${sched.enabled ? 'bg-[#F5A623]' : 'bg-[#D1D5DB]'}`}>
@@ -1017,38 +1060,40 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
                                     {hasPause ? (
                                       <div className="flex items-center gap-1 bg-[#F9FAFB] p-0.5 rounded-[7px] border border-[#E5E7EB] transition-all">
                                         {/* Início Pausa */}
-                                        <div className="relative flex items-center justify-center bg-white border border-[#E5E7EB] hover:border-[#F5A623] rounded-[6px] w-[50px] sm:w-[56px] h-[28px] cursor-pointer shadow-2xs">
-                                          <span className="text-[12px] sm:text-[13px] font-bold text-[#374151] select-none pointer-events-none tracking-tight">
-                                            {sched.breakStart || '--:--'}
-                                          </span>
-                                          <input
-                                            type="time"
-                                            value={sched.breakStart || ''}
-                                            onChange={(e) => updateScheduleDay(dayKey, 'breakStart', e.target.value || null)}
-                                            className="absolute inset-0 opacity-0 w-full h-full cursor-pointer z-10"
-                                          />
-                                        </div>
+                                        <select
+                                          aria-label={`Início pausa ${DAY_LABELS[dayKey]}`}
+                                          value={sched.breakStart || '12:00'}
+                                          onChange={(e) => updateScheduleDay(dayKey, 'breakStart', e.target.value || null)}
+                                          className="bg-white border border-[#E5E7EB] hover:border-[#F5A623] focus:border-[#F5A623] focus:outline-none rounded-[6px] w-[58px] sm:w-[64px] h-[32px] text-[12px] sm:text-[13px] font-bold text-[#374151] text-center tracking-tight cursor-pointer shadow-2xs appearance-none px-1"
+                                        >
+                                          {getTimeOptionsWithValue(sched.breakStart).map((t) => (
+                                            <option key={t} value={t}>
+                                              {t}
+                                            </option>
+                                          ))}
+                                        </select>
 
                                         <span className="text-[#9CA3AF] text-[10px] font-semibold select-none px-0.5">às</span>
 
                                         {/* Fim Pausa */}
-                                        <div className="relative flex items-center justify-center bg-white border border-[#E5E7EB] hover:border-[#F5A623] rounded-[6px] w-[50px] sm:w-[56px] h-[28px] cursor-pointer shadow-2xs">
-                                          <span className="text-[12px] sm:text-[13px] font-bold text-[#374151] select-none pointer-events-none tracking-tight">
-                                            {sched.breakEnd || '--:--'}
-                                          </span>
-                                          <input
-                                            type="time"
-                                            value={sched.breakEnd || ''}
-                                            onChange={(e) => updateScheduleDay(dayKey, 'breakEnd', e.target.value || null)}
-                                            className="absolute inset-0 opacity-0 w-full h-full cursor-pointer z-10"
-                                          />
-                                        </div>
+                                        <select
+                                          aria-label={`Fim pausa ${DAY_LABELS[dayKey]}`}
+                                          value={sched.breakEnd || '14:00'}
+                                          onChange={(e) => updateScheduleDay(dayKey, 'breakEnd', e.target.value || null)}
+                                          className="bg-white border border-[#E5E7EB] hover:border-[#F5A623] focus:border-[#F5A623] focus:outline-none rounded-[6px] w-[58px] sm:w-[64px] h-[32px] text-[12px] sm:text-[13px] font-bold text-[#374151] text-center tracking-tight cursor-pointer shadow-2xs appearance-none px-1"
+                                        >
+                                          {getTimeOptionsWithValue(sched.breakEnd).map((t) => (
+                                            <option key={t} value={t}>
+                                              {t}
+                                            </option>
+                                          ))}
+                                        </select>
                                       </div>
                                     ) : (
                                       <button
                                         type="button"
                                         onClick={() => togglePauseDay(dayKey)}
-                                        className="text-[10px] font-semibold text-[#6B7280] hover:text-[#D97706] hover:bg-[#FFFBEB] border border-dashed border-[#D1D5DB] rounded-[6px] px-2 h-[28px] transition-colors cursor-pointer flex items-center"
+                                        className="text-[10px] font-semibold text-[#6B7280] hover:text-[#D97706] hover:bg-[#FFFBEB] border border-dashed border-[#D1D5DB] rounded-[6px] px-2.5 h-[32px] transition-colors cursor-pointer flex items-center"
                                       >
                                         + Pausa
                                       </button>
@@ -1058,7 +1103,7 @@ export function SetupWizard({ onComplete, initialStep }: SetupWizardProps) {
                                     <button
                                       type="button"
                                       onClick={() => togglePauseDay(dayKey)}
-                                      className="w-[30px] flex justify-center shrink-0 cursor-pointer"
+                                      className="w-[34px] h-[32px] flex items-center justify-center shrink-0 cursor-pointer"
                                       title={hasPause ? `Remover pausa de ${DAY_LABELS[dayKey]}` : `Adicionar pausa em ${DAY_LABELS[dayKey]}`}
                                     >
                                       <div className={`w-[30px] h-[18px] rounded-full p-[2px] transition-colors relative ${hasPause ? 'bg-[#F5A623]' : 'bg-[#D1D5DB]'}`}>

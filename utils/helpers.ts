@@ -308,6 +308,62 @@ export const normalizePhone = (phone: string): string => {
   }
 };
 
+/**
+ * Generates all common Brazilian string representations of a phone number
+ * (raw 10/11 digits, canonical normalized 10 digits, formatted strings, and +55 variants)
+ * so Supabase queries match legacy formatted records and raw digit records alike.
+ */
+export const getBrazilianPhoneVariants = (phone: string): string[] => {
+  const variants = new Set<string>();
+  const trimmed = (phone || '').trim();
+  if (!trimmed) return [];
+
+  variants.add(trimmed);
+
+  let digits = digitsOnlyPhone(trimmed);
+  if (!digits) return Array.from(variants);
+
+  variants.add(digits);
+
+  // Strip country code 55 if present (12 or 13 digits)
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) {
+    const withoutCountry = digits.slice(2);
+    variants.add(withoutCountry);
+    digits = withoutCountry;
+  }
+
+  if (digits.length === 11 && digits[2] === '9') {
+    const tenDigits = digits.slice(0, 2) + digits.slice(3);
+    variants.add(tenDigits);
+    variants.add(formatPhone(digits));
+    variants.add(formatPhone(tenDigits));
+    variants.add(`55${digits}`);
+    variants.add(`+55${digits}`);
+    variants.add(`55${tenDigits}`);
+  } else if (digits.length === 10) {
+    const elevenDigits = `${digits.slice(0, 2)}9${digits.slice(2)}`;
+    variants.add(elevenDigits);
+    variants.add(formatPhone(digits));
+    variants.add(formatPhone(elevenDigits));
+    variants.add(`55${digits}`);
+    variants.add(`55${elevenDigits}`);
+    variants.add(`+55${elevenDigits}`);
+  } else {
+    const formatted = formatPhone(digits);
+    if (formatted) variants.add(formatted);
+  }
+
+  return Array.from(variants).filter(Boolean);
+};
+
+export const phonesMatch = (phoneA?: string | null, phoneB?: string | null): boolean => {
+  if (!phoneA || !phoneB) return false;
+  const normA = normalizePhone(phoneA);
+  const normB = normalizePhone(phoneB);
+  if (!normA || !normB) return false;
+  return normA === normB;
+};
+
 export const normalizeTime = (time: string | null | undefined): string => {
   if (!time) return '';
   // Split by ':' to handle HH:MM:SS or HH:MM

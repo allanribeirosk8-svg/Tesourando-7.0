@@ -167,7 +167,7 @@ export interface Customer {
   lastVisit?: string;
   createdAt?: string;
   updatedAt?: string;
-  history: { date: string; time?: string; service: string; price?: number }[];
+  history: { date: string; time?: string; service: string; price?: number; status?: 'completed' | 'no-show' }[];
   photos: { url: string; description?: string; date: string }[];
   avatar?: string; // Base64
 }
@@ -356,9 +356,12 @@ export interface AppState {
   
   // Notifications extensions
   notifications: AppNotification[];
+  realtimeNotificationToast: AppNotification | null;
+  dismissRealtimeNotificationToast: () => void;
   addNotification: (notification: Omit<AppNotification, 'id' | 'createdAt' | 'read'>) => Promise<void>;
   markNotificationAsRead: (id: string) => Promise<void>;
   markAllNotificationsAsRead: () => Promise<void>;
+  clearReadNotifications: () => Promise<void>;
   deleteNotification: (id: string) => Promise<void>;
 
   // Barbershop management state and operations
@@ -409,25 +412,64 @@ export interface BarbershopInvite {
 
 export interface AppNotification {
   id: string;
-  tenantId: string; // Multi-tenant link
-  staffId?: string | null; // Targeted staff or null for admin_owner/general
+  tenantId: string; // Multi-tenant link (barbershop_id)
+  staffId?: string | null; // Targeted staff_profiles.id or null for general
   title: string;
   message: string;
-  type: 'appointment_created' | 'appointment_confirmed' | 'appointment_cancelled' | 'appointment_reminder' | 'no_show_alert' | 'pending_close_alert' | 'operational_action';
+  type:
+    | 'new_appointment'
+    | 'appointment_created'
+    | 'appointment_confirmed'
+    | 'appointment_cancelled'
+    | 'appointment_reminder'
+    | 'no_show_alert'
+    | 'pending_close_alert'
+    | 'operational_action'
+    | string;
   read: boolean;
   createdAt: number;
   priority?: 'high' | 'medium' | 'low';
   expiresAt?: number | null;
   groupKey?: string | null;
   groupCount?: number;
+  data?: {
+    appointment_id?: string;
+    appointmentId?: string;
+    client_name?: string;
+    clientName?: string;
+    client_phone?: string;
+    clientPhone?: string;
+    staff_id?: string | null;
+    staffId?: string | null;
+    staff_name?: string | null;
+    staffName?: string | null;
+    service_name?: string;
+    serviceName?: string;
+    price?: number;
+    date?: string;
+    time?: string;
+    [key: string]: any;
+  };
   meta?: {
+    appointment_id?: string;
     appointmentId?: string;
     clientId?: string;
+    client_name?: string;
+    clientName?: string;
+    client_phone?: string;
     clientPhone?: string;
+    staff_id?: string | null;
+    staffId?: string | null;
+    staff_name?: string | null;
+    staffName?: string | null;
+    service_name?: string;
+    serviceName?: string;
     price?: number;
     date?: string;
     time?: string;
     actionType?: string;
     lastGroupUpdate?: number;
+    [key: string]: any;
   };
 }
+

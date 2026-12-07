@@ -53,6 +53,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { useStore } from '../context/Store';
 import { LancamentoModal } from '../components/LancamentoModal';
+import { FinanceGoalsTab } from '../components/FinanceGoalsTab';
 import { formatCurrency, getAvatarColor, getInitials } from '../utils/helpers';
 import { Transaction } from '../types';
 import { useSwipe } from '../hooks/useSwipe';
@@ -179,12 +180,14 @@ export const CaixaView: React.FC = () => {
     session,
     userRole,
     finishAppointment,
-    markNoShow
+    markNoShow,
+    activeTenant,
+    activeBarbershopId
   } = useStore();
 
   const isAdmin = userRole === 'admin_owner' || userRole === 'admin';
 
-  const [activeTab, setActiveTab] = useState<'resumo' | 'extrato' | 'equipe' | 'relatorios'>('resumo');
+  const [activeTab, setActiveTab] = useState<'resumo' | 'extrato' | 'equipe' | 'metas' | 'relatorios'>('resumo');
   const [relatoriosSubTab, setRelatoriosSubTab] = useState<'diagnostico' | 'clientes' | 'servicos' | 'agenda'>(() => isAdmin ? 'diagnostico' : 'servicos');
   const [selectedStaffForCommission, setSelectedStaffForCommission] = useState<any | null>(null);
   const [commissionPaymentSuccess, setCommissionPaymentSuccess] = useState<string | null>(null);
@@ -236,10 +239,12 @@ export const CaixaView: React.FC = () => {
     return staff.find(s => s.userId === session.user.id || s.id === session.user.id) || null;
   }, [staff, session]);
 
-  const hasMultipleStaff = useMemo(() => {
-    const activeStaff = staff.filter(s => s.status !== 'inactive');
-    return activeStaff.length > 1;
+  const activeStaffList = useMemo(() => {
+    return staff.filter(s => s.status !== 'inactive');
   }, [staff]);
+
+  const isSoloMode = activeStaffList.length <= 1;
+  const hasMultipleStaff = !isSoloMode;
 
   const [financeScope, setFinanceScope] = useState<'shop' | 'staff'>(() => {
     if (!isAdmin) return 'staff';
@@ -253,6 +258,10 @@ export const CaixaView: React.FC = () => {
   });
 
   useEffect(() => {
+    if (isSoloMode && activeTab === 'equipe') {
+      setActiveTab('resumo');
+      setSelectedStaffForCommission(null);
+    }
     if (!isAdmin) {
       setFinanceScope('staff');
       if (loggedInStaff?.id) {
@@ -275,7 +284,7 @@ export const CaixaView: React.FC = () => {
         setSelectedStaffScopeId(activeStaff[0]?.id || staff[0].id);
       }
     }
-  }, [isAdmin, loggedInStaff, staff, hasMultipleStaff, financeScope, activeTab, relatoriosSubTab]);
+  }, [isAdmin, isSoloMode, loggedInStaff, staff, hasMultipleStaff, financeScope, activeTab, relatoriosSubTab]);
 
   const selectedStaff = useMemo(() => {
     return staff.find(s => s.id === selectedStaffScopeId || s.userId === selectedStaffScopeId) || null;
@@ -391,6 +400,18 @@ export const CaixaView: React.FC = () => {
       cancelled = true;
     };
   }, [dateRange.start, dateRange.end]);
+
+  // Garante carregamento das transações do mês inteiro quando a aba Metas estiver ativa (mesmo se o filtro estiver em Dia/Semana)
+  useEffect(() => {
+    if (activeTab !== 'metas' || periodo === 'mes' || periodo === 'ano') return;
+    const y = selectedDate.getFullYear();
+    const m = selectedDate.getMonth();
+    const lastDay = new Date(y, m + 1, 0).getDate();
+    const mm = String(m + 1).padStart(2, '0');
+    const monthStart = `${y}-${mm}-01`;
+    const monthEnd = `${y}-${mm}-${String(lastDay).padStart(2, '0')}`;
+    Promise.resolve(loadTransactions(monthStart, monthEnd)).catch(() => {});
+  }, [activeTab, periodo, selectedDate, loadTransactions]);
 
   const handlePrev = () => {
     const d = new Date(selectedDate);
@@ -1468,7 +1489,7 @@ export const CaixaView: React.FC = () => {
                             </p>
                             <p className="text-[11px] text-slate-400 flex items-center gap-1.5 truncate leading-tight mt-0.5">
                               <span className="truncate">{categoryOrClient}</span>
-                              {isAdmin && (
+                              {isAdmin && !isSoloMode && (
                                 <>
                                   <span className="text-slate-600 shrink-0">•</span>
                                   <span className={`shrink-0 font-semibold ${linkedStaff ? 'text-[#A599FF]' : 'text-emerald-400/90'}`}>
@@ -3221,7 +3242,7 @@ export const CaixaView: React.FC = () => {
       return false;
     });
 
-    if (activeStaff.length === 0) {
+    if (!isSoloMode && activeStaff.length === 0) {
       return (
         <div className="flex flex-col items-center justify-center p-8 text-center min-h-[40vh] text-title">
           <Users size={48} className="text-[#A5B4FC] mb-4 opacity-40 animate-pulse" />
@@ -3232,6 +3253,95 @@ export const CaixaView: React.FC = () => {
         </div>
       );
     }
+
+    // Cálculos exclusivos do Modo Autônomo (isSoloMode === true)
+    const soloNetProfit = faturamento - expenseTotal;
+    const soloProfitMargin = faturamento > 0 ? Math.round((soloNetProfit / faturamento) * 100) : 0;
+
+    const WEEKDAY_NAMES_PT = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
+    const bestDayHighlight = (() => {
+      if (completedApts.length === 0) return null;
+      const byDay: Record<number, { revenue: number; count: number }> = {};
+      completedApts.forEach(a => {
+        const clean = (a.date || '').split('T')[0];
+        const parts = clean.split('-').map(Number);
+        if (parts.length !== 3) return;
+        const dow = new Date(parts[0], parts[1] - 1, parts[2]).getDay();
+        if (!byDay[dow]) byDay[dow] = { revenue: 0, count: 0 };
+        byDay[dow].revenue += Number(a.price || 0);
+        byDay[dow].count += 1;
+      });
+      const sorted = Object.entries(byDay).sort((a, b) => b[1].revenue - a[1].revenue || b[1].count - a[1].count);
+      if (sorted.length === 0) return null;
+      const [dowStr, stats] = sorted[0];
+      return {
+        label: WEEKDAY_NAMES_PT[Number(dowStr)] || '—',
+        revenue: stats.revenue,
+        count: stats.count
+      };
+    })();
+
+    const topServiceHighlight = (() => {
+      if (completedApts.length === 0) return null;
+      const byService: Record<string, { revenue: number; count: number }> = {};
+      completedApts.forEach(a => {
+        const srvName = (a.service || 'Atendimento').trim();
+        if (!byService[srvName]) byService[srvName] = { revenue: 0, count: 0 };
+        byService[srvName].revenue += Number(a.price || 0);
+        byService[srvName].count += 1;
+      });
+      const sorted = Object.entries(byService).sort((a, b) => b[1].revenue - a[1].revenue || b[1].count - a[1].count);
+      if (sorted.length === 0) return null;
+      return {
+        name: sorted[0][0],
+        revenue: sorted[0][1].revenue,
+        count: sorted[0][1].count
+      };
+    })();
+
+    const bestShiftHighlight = (() => {
+      if (completedApts.length === 0) return null;
+      const shifts: Record<'Manhã' | 'Tarde' | 'Noite', number> = { Manhã: 0, Tarde: 0, Noite: 0 };
+      completedApts.forEach(a => {
+        const hour = parseInt((a.time || '12:00').split(':')[0], 10);
+        if (isNaN(hour)) return;
+        if (hour < 12) shifts['Manhã'] += 1;
+        else if (hour < 18) shifts['Tarde'] += 1;
+        else shifts['Noite'] += 1;
+      });
+      const sorted = (Object.entries(shifts) as Array<['Manhã' | 'Tarde' | 'Noite', number]>).sort((a, b) => b[1] - a[1]);
+      if (sorted.length === 0 || sorted[0][1] === 0) return null;
+      return {
+        label: sorted[0][0],
+        pct: Math.round((sorted[0][1] / completedApts.length) * 100),
+        count: sorted[0][1]
+      };
+    })();
+
+    const EXPENSE_CATEGORY_META: Record<string, { label: string; color: string }> = {
+      rent: { label: 'Aluguel', color: 'bg-rose-400' },
+      supply: { label: 'Insumos', color: 'bg-amber-400' },
+      equipment: { label: 'Equipamento', color: 'bg-indigo-400' },
+      fee: { label: 'Taxa/Maquininha', color: 'bg-sky-400' },
+      commission: { label: 'Comissão', color: 'bg-purple-400' },
+      other: { label: 'Outros', color: 'bg-slate-400' }
+    };
+
+    const expensesByCategory = (() => {
+      const expenseTxs = txNoPeriodo.filter(t => t.type === 'expense');
+      if (expenseTxs.length === 0) return [];
+      const map: Record<string, { category: string; label: string; color: string; total: number; count: number }> = {};
+      expenseTxs.forEach(t => {
+        const cat = t.category || 'other';
+        const meta = EXPENSE_CATEGORY_META[cat] || EXPENSE_CATEGORY_META.other;
+        if (!map[cat]) {
+          map[cat] = { category: cat, label: meta.label, color: meta.color, total: 0, count: 0 };
+        }
+        map[cat].total += Number(t.amount || 0);
+        map[cat].count += 1;
+      });
+      return Object.values(map).sort((a, b) => b.total - a.total);
+    })();
 
     return (
       <div className="flex flex-col gap-3.5">
@@ -3250,26 +3360,56 @@ export const CaixaView: React.FC = () => {
           <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
             <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#34D399]">Faturamento Bruto</span>
             <div>
-              <h4 className="text-xl font-black text-[#34D399] mt-0.5 leading-tight">{formatCurrency(totalGrossRevenue)}</h4>
-              <p className="text-[9px] text-[#A7F3D0] mt-0.5 truncate">Apenas agendamentos</p>
+              <h4 className="text-xl font-black text-[#34D399] mt-0.5 leading-tight">{formatCurrency(isSoloMode ? faturamento : totalGrossRevenue)}</h4>
+              <p className="text-[9px] text-[#A7F3D0] mt-0.5 truncate">
+                {isSoloMode ? (manualIncome > 0 ? 'Agendamentos + avulsos' : 'Entradas do período') : 'Apenas agendamentos'}
+              </p>
             </div>
           </div>
 
-          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#F43F5E]">Comissões Estimadas</span>
-            <div>
-              <h4 className="text-xl font-black text-[#F43F5E] mt-0.5 leading-tight">{formatCurrency(totalCommissionsEarned)}</h4>
-              <p className="text-[9px] text-[#FDA4AF] mt-0.5 truncate">Devido à equipe</p>
-            </div>
-          </div>
+          {isSoloMode ? (
+            <>
+              <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#F43F5E]">Despesas do Período</span>
+                <div>
+                  <h4 className="text-xl font-black text-[#F43F5E] mt-0.5 leading-tight">{formatCurrency(expenseTotal)}</h4>
+                  <p className="text-[9px] text-[#FDA4AF] mt-0.5 truncate">Saídas lançadas</p>
+                </div>
+              </div>
 
-          <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#818CF8]">Líquido Salão</span>
-            <div>
-              <h4 className="text-xl font-black text-[#818CF8] mt-0.5 leading-tight">{formatCurrency(totalNetSalon)}</h4>
-              <p className="text-[9px] text-[#C7D2FE] mt-0.5 truncate">Retido no estabelecimento</p>
-            </div>
-          </div>
+              <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+                <span className={`text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate ${soloNetProfit >= 0 ? 'text-[#34D399]' : 'text-[#F43F5E]'}`}>
+                  Lucro Líquido Real
+                </span>
+                <div>
+                  <h4 className={`text-xl font-black mt-0.5 leading-tight ${soloNetProfit >= 0 ? 'text-[#34D399]' : 'text-[#F43F5E]'}`}>
+                    {formatCurrency(soloNetProfit)}
+                  </h4>
+                  <p className={`text-[9px] mt-0.5 truncate ${soloNetProfit >= 0 ? 'text-[#A7F3D0]' : 'text-[#FDA4AF]'}`}>
+                    {faturamento > 0 ? `${soloProfitMargin}% de margem` : 'Entradas − Saídas'}
+                  </p>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#F43F5E]">Comissões Estimadas</span>
+                <div>
+                  <h4 className="text-xl font-black text-[#F43F5E] mt-0.5 leading-tight">{formatCurrency(totalCommissionsEarned)}</h4>
+                  <p className="text-[9px] text-[#FDA4AF] mt-0.5 truncate">Devido à equipe</p>
+                </div>
+              </div>
+
+              <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-[#818CF8]">Líquido Salão</span>
+                <div>
+                  <h4 className="text-xl font-black text-[#818CF8] mt-0.5 leading-tight">{formatCurrency(totalNetSalon)}</h4>
+                  <p className="text-[9px] text-[#C7D2FE] mt-0.5 truncate">Retido no estabelecimento</p>
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="bg-surface rounded-2xl p-3 border border-white/5 flex flex-col justify-between">
             <span className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate text-amber-400">Ticket Médio</span>
@@ -3413,214 +3553,398 @@ export const CaixaView: React.FC = () => {
           </div>
         )}
 
-        {/* Bloco 2: Barras Horizontais Comparativas (Faturamento vs Comissão por Profissional) */}
-        {totalGrossRevenue > 0 && (
-          <div className="bg-surface rounded-2xl p-4 border border-white/5">
-            <div className="flex items-center justify-between mb-3">
-              <h4 className="text-xs font-bold text-white uppercase tracking-wider">Faturamento vs Comissão por Profissional</h4>
-              <div className="flex items-center gap-3 text-[10px] font-bold shrink-0">
-                <span className="flex items-center gap-1 text-emerald-400">
-                  <span className="w-2 h-2 rounded-full bg-[#34D399]" /> Bruto
-                </span>
-                <span className="flex items-center gap-1 text-rose-400">
-                  <span className="w-2 h-2 rounded-full bg-[#F43F5E]" /> Comissão
+        {/* Bloco 2: Barras Horizontais Comparativas (Solo: Entradas vs Saídas | Equipe: Faturamento vs Comissão) */}
+        {isSoloMode ? (
+          (faturamento > 0 || expenseTotal > 0) && (
+            <div className="bg-surface rounded-2xl p-4 border border-white/5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-white uppercase tracking-wider">Entradas vs Saídas do Período</h4>
+                <span className={`text-[10px] font-black px-2 py-0.5 rounded-md ${
+                  soloNetProfit >= 0 ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'
+                }`}>
+                  {faturamento > 0 ? `${soloProfitMargin}% margem` : 'Balanço'}
                 </span>
               </div>
-            </div>
 
-            <div className="space-y-3.5">
-              {staffMetrics.map(item => {
-                const grossPct = item.gross > 0 ? Math.max((item.gross / maxStaffGross) * 100, 6) : 0;
-                const commPct = item.commission > 0 ? Math.max((item.commission / maxStaffGross) * 100, 6) : 0;
-
+              {(() => {
+                const maxVal = Math.max(faturamento, expenseTotal, 1);
+                const incomePct = faturamento > 0 ? Math.max((faturamento / maxVal) * 100, 6) : 0;
+                const expensePct = expenseTotal > 0 ? Math.max((expenseTotal / maxVal) * 100, 6) : 0;
                 return (
-                  <div key={item.staff.id} className="bg-background/35 rounded-xl p-3 border border-white/5 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <div className="w-6 h-6 rounded-full bg-surface overflow-hidden flex items-center justify-center text-secondary border border-secondary/60 shrink-0">
-                          {item.staff.photo ? (
-                            <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
-                          ) : (
-                            <span className="text-[10px] font-black uppercase">{getInitials(item.staff.name)}</span>
-                          )}
-                        </div>
-                        <span className="text-xs font-black text-white truncate">{item.staff.name}</span>
-                        <span className="px-1.5 py-0.5 rounded-md bg-[#8B7CFF]/15 text-[#A599FF] text-[9px] font-extrabold shrink-0">
-                          {item.staff.commissionRate || 0}% com.
+                  <div className="bg-background/35 rounded-xl p-3 border border-white/5 space-y-2.5">
+                    {/* Entradas */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-slate-200">Entradas Totais</span>
+                        <span className="text-xs font-black text-[#34D399] whitespace-nowrap">
+                          {formatCurrency(faturamento)}
                         </span>
                       </div>
-                      <span className="text-[10px] font-bold text-slate-400 shrink-0">
-                        {item.completed} {item.completed === 1 ? 'atend.' : 'atend.'}
-                      </span>
+                      <div className="w-full bg-primary/50 rounded-full h-2.5 overflow-hidden">
+                        <div
+                          className="h-2.5 rounded-full bg-gradient-to-r from-[#F59E0B] to-[#34D399] transition-all"
+                          style={{ width: `${incomePct}%` }}
+                        />
+                      </div>
+                      <p className="text-[10px] text-slate-400">
+                        Agendamentos: {formatCurrency(aptIncome)} · Avulsos/Produtos: {formatCurrency(manualIncome)}
+                      </p>
                     </div>
 
-                    {/* Barra Faturamento Bruto */}
+                    {/* Saídas */}
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-semibold text-slate-400 w-16 shrink-0">Bruto</span>
-                        <div className="flex-1 bg-primary/50 rounded-full h-2.5 overflow-hidden">
-                          <div
-                            className="h-2.5 rounded-full bg-[#34D399] transition-all"
-                            style={{ width: `${grossPct}%` }}
-                          />
-                        </div>
-                        <span className="text-xs font-black text-[#34D399] w-20 text-right shrink-0">
-                          {formatCurrency(item.gross)}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-slate-200">Despesas Totais</span>
+                        <span className="text-xs font-black text-[#F43F5E] whitespace-nowrap">
+                          {formatCurrency(expenseTotal)}
                         </span>
                       </div>
+                      <div className="w-full bg-primary/50 rounded-full h-2.5 overflow-hidden">
+                        <div
+                          className="h-2.5 rounded-full bg-[#F43F5E] transition-all"
+                          style={{ width: `${expensePct}%` }}
+                        />
+                      </div>
+                    </div>
 
-                      {/* Barra Comissão */}
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-semibold text-slate-400 w-16 shrink-0">Comissão</span>
-                        <div className="flex-1 bg-primary/50 rounded-full h-2.5 overflow-hidden">
-                          <div
-                            className="h-2.5 rounded-full bg-[#F43F5E] transition-all"
-                            style={{ width: `${commPct}%` }}
-                          />
-                        </div>
-                        <span className="text-xs font-black text-[#F43F5E] w-20 text-right shrink-0">
-                          {formatCurrency(item.commission)}
-                        </span>
-                      </div>
+                    <div className="pt-2 border-t border-white/5 flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        Saldo Líquido Real
+                      </span>
+                      <span className={`text-xs font-black whitespace-nowrap ${
+                        soloNetProfit >= 0 ? 'text-[#34D399]' : 'text-[#F43F5E]'
+                      }`}>
+                        {soloNetProfit >= 0 ? '+' : ''}{formatCurrency(soloNetProfit)}
+                      </span>
                     </div>
                   </div>
                 );
-              })}
+              })()}
             </div>
-          </div>
-        )}
-
-        {/* Bloco 3: Destaques do Período em Grid Horizontal Compacto (grid-cols-3 gap-2) */}
-        {completedAptsCount > 0 && (
-          <div className="bg-surface rounded-2xl p-3.5 border border-white/5 flex flex-col gap-2.5">
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider">Destaques do Período</h4>
-            <div className="grid grid-cols-3 gap-2">
-              {topFaturamento && topFaturamento.gross > 0 && (
-                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
-                  <div>
-                    <div className="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center mb-1.5">
-                      <TrendingUp size={13} />
-                    </div>
-                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
-                      Faturam.
-                    </span>
-                  </div>
-                  <p className="text-xs font-black text-white truncate mt-1.5">
-                    {formatShortName(topFaturamento.staff.name)}
-                  </p>
-                  <p className="text-[11px] text-emerald-400 font-black mt-0.5 whitespace-nowrap">
-                    {formatCurrency(topFaturamento.gross)}
-                  </p>
-                </div>
-              )}
-
-              {topProdutividade && topProdutividade.completed > 0 && (
-                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
-                  <div>
-                    <div className="w-6 h-6 rounded-lg bg-indigo-500/15 text-indigo-400 flex items-center justify-center mb-1.5">
-                      <Smile size={13} />
-                    </div>
-                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
-                      PRESENÇA
-                    </span>
-                  </div>
-                  <p className="text-xs font-black text-white truncate mt-1.5">
-                    {formatShortName(topProdutividade.staff.name)}
-                  </p>
-                  <p className="text-[11px] text-indigo-400 font-black mt-0.5 whitespace-nowrap">
-                    {Math.round(topProdutividade.utilizationRate)}% ({topProdutividade.completed} atend.)
-                  </p>
-                </div>
-              )}
-
-              {topTicket && topTicket.avgTicket > 0 && (
-                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
-                  <div>
-                    <div className="w-6 h-6 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center mb-1.5">
-                      <CircleDollarSign size={13} />
-                    </div>
-                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
-                      TICKET MÉDIO
-                    </span>
-                  </div>
-                  <p className="text-xs font-black text-white truncate mt-1.5">
-                    {formatShortName(topTicket.staff.name)}
-                  </p>
-                  <p className="text-[11px] text-amber-400 font-black mt-0.5 whitespace-nowrap">
-                    {formatCurrency(topTicket.avgTicket)}
-                  </p>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Bloco 4: Tabela/Lista Comparativa Slim de Produtividade por Profissional */}
-        <div className="bg-surface rounded-2xl p-4 border border-white/5">
-          <div className="flex items-center justify-between mb-2.5">
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider">Produtividade por Profissional</h4>
-            <span className="text-[9px] text-title uppercase font-bold tracking-widest">
-              {activeStaff.length} {activeStaff.length === 1 ? 'ativo' : 'ativos'}
-            </span>
-          </div>
-
-          {/* Cabeçalho da Tabela Slim */}
-          <div className="grid grid-cols-12 gap-2 px-2 pb-2 border-b border-white/10 text-[9px] font-extrabold uppercase tracking-wider text-slate-400">
-            <div className="col-span-5">Profissional</div>
-            <div className="col-span-2 text-center">Atend.</div>
-            <div className="col-span-2 text-center">Presença</div>
-            <div className="col-span-3 text-right">Faturam.</div>
-          </div>
-
-          <div className="divide-y divide-white/5">
-            {staffMetrics.map(item => (
-              <div key={item.staff.id} className="grid grid-cols-12 gap-2 items-center py-2.5 px-2 hover:bg-white/[0.02] transition-colors">
-                {/* Avatar + Nome */}
-                <div className="col-span-5 flex items-center gap-2 min-w-0">
-                  <div className="w-7 h-7 rounded-full bg-surface overflow-hidden flex items-center justify-center text-secondary border border-secondary/70 shrink-0">
-                    {item.staff.photo ? (
-                      <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
-                    ) : (
-                      <span className="text-[10px] font-black uppercase">{getInitials(item.staff.name)}</span>
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-white truncate">{formatShortName(item.staff.name)}</p>
-                    <p className="text-[9px] text-slate-400 truncate">
-                      {item.staff.commissionRate || 0}% com. · Líq. {formatCurrency(item.net)}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Atendimentos */}
-                <div className="col-span-2 text-center">
-                  <span className="text-xs font-black text-white">{item.completed}</span>
-                  <span className="text-[10px] text-slate-500">/{item.total}</span>
-                </div>
-
-                {/* % Presença */}
-                <div className="col-span-2 flex justify-center">
-                  <span className={`text-[10px] px-1.5 py-0.5 font-extrabold rounded-md ${
-                    item.utilizationRate >= 80
-                      ? 'bg-emerald-500/15 text-emerald-400'
-                      : item.utilizationRate >= 50
-                        ? 'bg-amber-500/15 text-amber-400'
-                        : 'bg-rose-500/15 text-rose-400'
-                  }`}>
-                    {Math.round(item.utilizationRate)}%
+          )
+        ) : (
+          totalGrossRevenue > 0 && (
+            <div className="bg-surface rounded-2xl p-4 border border-white/5">
+              <div className="flex items-center justify-between mb-3">
+                <h4 className="text-xs font-bold text-white uppercase tracking-wider">Faturamento vs Comissão por Profissional</h4>
+                <div className="flex items-center gap-3 text-[10px] font-bold shrink-0">
+                  <span className="flex items-center gap-1 text-emerald-400">
+                    <span className="w-2 h-2 rounded-full bg-[#34D399]" /> Bruto
+                  </span>
+                  <span className="flex items-center gap-1 text-rose-400">
+                    <span className="w-2 h-2 rounded-full bg-[#F43F5E]" /> Comissão
                   </span>
                 </div>
+              </div>
 
-                {/* Faturamento */}
-                <div className="col-span-3 text-right">
-                  <p className="text-xs font-black text-emerald-400 whitespace-nowrap">
-                    {formatCurrency(item.gross)}
+              <div className="space-y-3.5">
+                {staffMetrics.map(item => {
+                  const grossPct = item.gross > 0 ? Math.max((item.gross / maxStaffGross) * 100, 6) : 0;
+                  const commPct = item.commission > 0 ? Math.max((item.commission / maxStaffGross) * 100, 6) : 0;
+
+                  return (
+                    <div key={item.staff.id} className="bg-background/35 rounded-xl p-3 border border-white/5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-6 h-6 rounded-full bg-surface overflow-hidden flex items-center justify-center text-secondary border border-secondary/60 shrink-0">
+                            {item.staff.photo ? (
+                              <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
+                            ) : (
+                              <span className="text-[10px] font-black uppercase">{getInitials(item.staff.name)}</span>
+                            )}
+                          </div>
+                          <span className="text-xs font-black text-white truncate">{item.staff.name}</span>
+                          <span className="px-1.5 py-0.5 rounded-md bg-[#8B7CFF]/15 text-[#A599FF] text-[9px] font-extrabold shrink-0">
+                            {item.staff.commissionRate || 0}% com.
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-bold text-slate-400 shrink-0">
+                          {item.completed} {item.completed === 1 ? 'atend.' : 'atend.'}
+                        </span>
+                      </div>
+
+                      {/* Barra Faturamento Bruto */}
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-semibold text-slate-400 w-16 shrink-0">Bruto</span>
+                          <div className="flex-1 bg-primary/50 rounded-full h-2.5 overflow-hidden">
+                            <div
+                              className="h-2.5 rounded-full bg-[#34D399] transition-all"
+                              style={{ width: `${grossPct}%` }}
+                            />
+                          </div>
+                          <span className="text-xs font-black text-[#34D399] w-20 text-right shrink-0">
+                            {formatCurrency(item.gross)}
+                          </span>
+                        </div>
+
+                        {/* Barra Comissão */}
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-semibold text-slate-400 w-16 shrink-0">Comissão</span>
+                          <div className="flex-1 bg-primary/50 rounded-full h-2.5 overflow-hidden">
+                            <div
+                              className="h-2.5 rounded-full bg-[#F43F5E] transition-all"
+                              style={{ width: `${commPct}%` }}
+                            />
+                          </div>
+                          <span className="text-xs font-black text-[#F43F5E] w-20 text-right shrink-0">
+                            {formatCurrency(item.commission)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )
+        )}
+
+        {/* Bloco 3: Destaques (Solo: Destaques do Negócio | Equipe: Destaques do Período) */}
+        {completedAptsCount > 0 && (
+          isSoloMode ? (
+            <div className="bg-surface rounded-2xl p-3.5 border border-white/5 flex flex-col gap-2.5">
+              <h4 className="text-xs font-bold text-white uppercase tracking-wider">Destaques do Negócio</h4>
+              <div className="grid grid-cols-3 gap-2">
+                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0">
+                  <div>
+                    <div className="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center mb-1.5">
+                      <Calendar size={13} />
+                    </div>
+                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block leading-tight">
+                      Melhor Dia
+                    </span>
+                  </div>
+                  <p className="text-xs font-black text-white mt-1.5 leading-tight break-words">
+                    {bestDayHighlight?.label || '—'}
+                  </p>
+                  <p className="text-[11px] text-emerald-400 font-black mt-0.5 whitespace-nowrap">
+                    {bestDayHighlight ? formatCurrency(bestDayHighlight.revenue) : 'R$ 0,00'}
+                  </p>
+                </div>
+
+                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0">
+                  <div>
+                    <div className="w-6 h-6 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center mb-1.5">
+                      <Scissors size={13} />
+                    </div>
+                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block leading-tight">
+                      Top Serviço
+                    </span>
+                  </div>
+                  <p className="text-xs font-black text-white mt-1.5 leading-tight line-clamp-2">
+                    {topServiceHighlight?.name || '—'}
+                  </p>
+                  <p className="text-[11px] text-amber-400 font-black mt-0.5 whitespace-nowrap">
+                    {topServiceHighlight ? formatCurrency(topServiceHighlight.revenue) : 'R$ 0,00'}
+                  </p>
+                </div>
+
+                <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0">
+                  <div>
+                    <div className="w-6 h-6 rounded-lg bg-indigo-500/15 text-indigo-400 flex items-center justify-center mb-1.5">
+                      <Clock size={13} />
+                    </div>
+                    <span className="text-[9px] font-bold tracking-wider uppercase text-title block leading-tight">
+                      Turno Forte
+                    </span>
+                  </div>
+                  <p className="text-xs font-black text-white mt-1.5 leading-tight">
+                    {bestShiftHighlight?.label || '—'}
+                  </p>
+                  <p className="text-[11px] text-indigo-400 font-black mt-0.5 whitespace-nowrap">
+                    {bestShiftHighlight ? `${bestShiftHighlight.pct}% atend.` : '0%'}
                   </p>
                 </div>
               </div>
-            ))}
+            </div>
+          ) : (
+            <div className="bg-surface rounded-2xl p-3.5 border border-white/5 flex flex-col gap-2.5">
+              <h4 className="text-xs font-bold text-white uppercase tracking-wider">Destaques do Período</h4>
+              <div className="grid grid-cols-3 gap-2">
+                {topFaturamento && topFaturamento.gross > 0 && (
+                  <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
+                    <div>
+                      <div className="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center mb-1.5">
+                        <TrendingUp size={13} />
+                      </div>
+                      <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
+                        Faturam.
+                      </span>
+                    </div>
+                    <p className="text-xs font-black text-white truncate mt-1.5">
+                      {formatShortName(topFaturamento.staff.name)}
+                    </p>
+                    <p className="text-[11px] text-emerald-400 font-black mt-0.5 whitespace-nowrap">
+                      {formatCurrency(topFaturamento.gross)}
+                    </p>
+                  </div>
+                )}
+
+                {topProdutividade && topProdutividade.completed > 0 && (
+                  <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
+                    <div>
+                      <div className="w-6 h-6 rounded-lg bg-indigo-500/15 text-indigo-400 flex items-center justify-center mb-1.5">
+                        <Smile size={13} />
+                      </div>
+                      <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
+                        PRESENÇA
+                      </span>
+                    </div>
+                    <p className="text-xs font-black text-white truncate mt-1.5">
+                      {formatShortName(topProdutividade.staff.name)}
+                    </p>
+                    <p className="text-[11px] text-indigo-400 font-black mt-0.5 whitespace-nowrap">
+                      {Math.round(topProdutividade.utilizationRate)}% ({topProdutividade.completed} atend.)
+                    </p>
+                  </div>
+                )}
+
+                {topTicket && topTicket.avgTicket > 0 && (
+                  <div className="bg-background/40 p-2.5 rounded-xl border border-white/5 flex flex-col justify-between min-w-0 overflow-hidden">
+                    <div>
+                      <div className="w-6 h-6 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center mb-1.5">
+                        <CircleDollarSign size={13} />
+                      </div>
+                      <span className="text-[9px] font-bold tracking-wider uppercase text-title block whitespace-nowrap">
+                        TICKET MÉDIO
+                      </span>
+                    </div>
+                    <p className="text-xs font-black text-white truncate mt-1.5">
+                      {formatShortName(topTicket.staff.name)}
+                    </p>
+                    <p className="text-[11px] text-amber-400 font-black mt-0.5 whitespace-nowrap">
+                      {formatCurrency(topTicket.avgTicket)}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          )
+        )}
+
+        {/* Bloco 4: Solo: Despesas por Categoria | Equipe: Produtividade por Profissional */}
+        {isSoloMode ? (
+          expensesByCategory.length === 0 ? (
+            <div className="py-2.5 px-3.5 rounded-xl bg-surface border border-white/5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Wallet size={14} className="text-slate-400 shrink-0" />
+                <span className="text-xs font-semibold text-slate-300 truncate">
+                  Nenhuma despesa registrada no período
+                </span>
+              </div>
+              <span className="text-[11px] font-bold text-slate-400 whitespace-nowrap shrink-0">
+                R$ 0,00
+              </span>
+            </div>
+          ) : (
+            <div className="bg-surface rounded-2xl p-4 border border-white/5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-white uppercase tracking-wider">Despesas por Categoria</h4>
+                <span className="text-[10px] font-extrabold text-rose-400 whitespace-nowrap">
+                  {formatCurrency(expenseTotal)}
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                {expensesByCategory.map(item => {
+                  const pct = expenseTotal > 0 ? Math.round((item.total / expenseTotal) * 100) : 0;
+                  return (
+                    <div key={item.category} className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${item.color}`} />
+                          <span className="text-xs font-bold text-white truncate">{item.label}</span>
+                          <span className="text-[10px] text-slate-400 shrink-0">
+                            ({item.count} {item.count === 1 ? 'lanç.' : 'lanç.'})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[10px] font-bold text-slate-400">{pct}%</span>
+                          <span className="text-xs font-black text-rose-400 whitespace-nowrap">
+                            {formatCurrency(item.total)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-primary/50 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${item.color} transition-all`}
+                          style={{ width: `${Math.max(pct, 4)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )
+        ) : (
+          <div className="bg-surface rounded-2xl p-4 border border-white/5">
+            <div className="flex items-center justify-between mb-2.5">
+              <h4 className="text-xs font-bold text-white uppercase tracking-wider">Produtividade por Profissional</h4>
+              <span className="text-[9px] text-title uppercase font-bold tracking-widest">
+                {activeStaff.length} {activeStaff.length === 1 ? 'ativo' : 'ativos'}
+              </span>
+            </div>
+
+            {/* Cabeçalho da Tabela Slim */}
+            <div className="grid grid-cols-12 gap-2 px-2 pb-2 border-b border-white/10 text-[9px] font-extrabold uppercase tracking-wider text-slate-400">
+              <div className="col-span-5">Profissional</div>
+              <div className="col-span-2 text-center">Atend.</div>
+              <div className="col-span-2 text-center">Presença</div>
+              <div className="col-span-3 text-right">Faturam.</div>
+            </div>
+
+            <div className="divide-y divide-white/5">
+              {staffMetrics.map(item => (
+                <div key={item.staff.id} className="grid grid-cols-12 gap-2 items-center py-2.5 px-2 hover:bg-white/[0.02] transition-colors">
+                  {/* Avatar + Nome */}
+                  <div className="col-span-5 flex items-center gap-2 min-w-0">
+                    <div className="w-7 h-7 rounded-full bg-surface overflow-hidden flex items-center justify-center text-secondary border border-secondary/70 shrink-0">
+                      {item.staff.photo ? (
+                        <img referrerPolicy="no-referrer" src={item.staff.photo} alt={item.staff.name} className="w-full h-full object-cover" />
+                      ) : (
+                        <span className="text-[10px] font-black uppercase">{getInitials(item.staff.name)}</span>
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white truncate">{formatShortName(item.staff.name)}</p>
+                      <p className="text-[9px] text-slate-400 truncate">
+                        {item.staff.commissionRate || 0}% com. · Líq. {formatCurrency(item.net)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Atendimentos */}
+                  <div className="col-span-2 text-center">
+                    <span className="text-xs font-black text-white">{item.completed}</span>
+                    <span className="text-[10px] text-slate-500">/{item.total}</span>
+                  </div>
+
+                  {/* % Presença */}
+                  <div className="col-span-2 flex justify-center">
+                    <span className={`text-[10px] px-1.5 py-0.5 font-extrabold rounded-md ${
+                      item.utilizationRate >= 80
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : item.utilizationRate >= 50
+                          ? 'bg-amber-500/15 text-amber-400'
+                          : 'bg-rose-500/15 text-rose-400'
+                    }`}>
+                      {Math.round(item.utilizationRate)}%
+                    </span>
+                  </div>
+
+                  {/* Faturamento */}
+                  <div className="col-span-3 text-right">
+                    <p className="text-xs font-black text-emerald-400 whitespace-nowrap">
+                      {formatCurrency(item.gross)}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Disclaimer Operacional */}
         <p className="text-[9px] text-title/40 text-center leading-relaxed">
@@ -3820,95 +4144,125 @@ export const CaixaView: React.FC = () => {
           </div>
         </div>
 
-        {/* LINHA 4: NAVEGAÇÃO PRINCIPAL DO FINANCEIRO (Abas Primárias - h-9) */}
-        <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} bg-surface rounded-xl p-1 h-9 gap-1 border border-white/10 shadow-inner items-center`}>
-          {(isAdmin
-            ? (['resumo', 'extrato', 'equipe', 'relatorios'] as const)
-            : (['resumo', 'extrato', 'relatorios'] as const)
-          ).map(t => {
-            const isTabActive = activeTab === t;
+        {/* LINHA 4 + LINHA 5: NAVEGAÇÃO PRINCIPAL + GAVETA ANIMADA DE SUB-PÍLULAS DE RELATÓRIOS */}
+        <div className="w-full flex flex-col">
+          {/* LINHA 4: NAVEGAÇÃO PRINCIPAL DO FINANCEIRO (Abas Primárias Mobile-First 360px+) */}
+          {(() => {
+            const visibleTabs =
+              isAdmin && !isSoloMode
+                ? (['resumo', 'extrato', 'equipe', 'metas', 'relatorios'] as const)
+                : (['resumo', 'extrato', 'metas', 'relatorios'] as const);
             return (
-              <button
-                key={t}
-                type="button"
-                onClick={() => {
-                  if (activeTab === t && !selectedStaffForCommission) {
-                    resetFinanceScroll('smooth');
-                  } else {
-                    resetFinanceScroll('instant');
-                    setActiveTab(t);
-                    setSelectedStaffForCommission(null);
-                  }
-                }}
-                className={`h-7 px-1 rounded-lg text-[11px] font-bold uppercase tracking-tight transition-all duration-200 text-center cursor-pointer border-none flex items-center justify-center whitespace-nowrap ${
-                  isTabActive
-                    ? financeScope === 'staff'
-                      ? 'bg-[#8B7CFF] hover:bg-[#7C6CFF] text-white shadow-[0_2px_10px_rgba(139,124,255,0.35)]'
-                      : 'bg-secondary hover:bg-secondary/90 text-white shadow-[0_2px_10px_rgba(245,158,11,0.3)]'
-                    : 'bg-transparent text-title hover:text-white hover:bg-white/[0.04]'
-                }`}
-              >
-                {t === 'resumo' ? 'Resumo'
-                  : t === 'extrato' ? 'Extrato'
-                  : t === 'equipe' ? 'Equipe'
-                  : 'Relatórios'}
-              </button>
+              <div className="relative z-10 flex items-center justify-between gap-1 p-1 rounded-2xl bg-[#0F1E35] border border-white/10 overflow-x-auto scrollbar-none [&::-webkit-scrollbar]:hidden shadow-inner">
+                {visibleTabs.map(t => {
+                  const isTabActive = activeTab === t;
+                  return (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => {
+                        if (activeTab === t && !selectedStaffForCommission) {
+                          resetFinanceScroll('smooth');
+                        } else {
+                          resetFinanceScroll('instant');
+                          setActiveTab(t);
+                          setSelectedStaffForCommission(null);
+                        }
+                      }}
+                      className={`px-2.5 py-2 text-[11px] font-bold whitespace-nowrap rounded-xl transition-all shrink-0 cursor-pointer border-none flex items-center justify-center ${
+                        visibleTabs.length <= 4 ? 'flex-1' : ''
+                      } ${
+                        isTabActive
+                          ? financeScope === 'staff'
+                            ? 'bg-[#8B7CFF] hover:bg-[#7C6CFF] text-white shadow-[0_2px_10px_rgba(139,124,255,0.35)]'
+                            : 'bg-secondary hover:bg-secondary/90 text-white shadow-[0_2px_10px_rgba(245,158,11,0.3)]'
+                          : 'bg-transparent text-title hover:text-white hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      {t === 'resumo' ? 'Resumo'
+                        : t === 'extrato' ? 'Extrato'
+                        : t === 'equipe' ? 'Equipe'
+                        : t === 'metas' ? 'Metas'
+                        : 'Relatórios'}
+                    </button>
+                  );
+                })}
+              </div>
             );
-          })}
-        </div>
+          })()}
 
-        {/* LINHA 5: SUB-PÍLULAS DE RELATÓRIOS CONGELADAS (Quando Relatórios estiver ativo) */}
-        {activeTab === 'relatorios' && (
-          <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} w-full bg-surface/60 rounded-xl p-1 gap-1 border border-white/5 shadow-inner animate-in fade-in duration-150`}>
-            {(isAdmin
-              ? [
-                  { id: 'diagnostico', label: 'Geral', icon: Activity },
-                  { id: 'clientes', label: 'Clientes', icon: Users },
-                  { id: 'servicos', label: 'Serviços', icon: Scissors },
-                  { id: 'agenda', label: 'Ocupação', icon: Calendar },
-                ]
-              : [
-                  { id: 'servicos', label: 'Serviços', icon: Scissors },
-                  { id: 'clientes', label: 'Clientes', icon: Users },
-                  { id: 'agenda', label: 'Ocupação', icon: Calendar },
-                ]
-            ).map(sub => {
-              const Icon = sub.icon;
-              const isActive = relatoriosSubTab === sub.id;
-              return (
-                <button
-                  key={sub.id}
-                  type="button"
-                  onClick={() => {
-                    if (relatoriosSubTab === sub.id) {
-                      resetFinanceScroll('smooth');
-                    } else {
-                      resetFinanceScroll('instant');
-                      setRelatoriosSubTab(sub.id as any);
-                    }
-                  }}
-                  className={`w-full h-7 px-1 sm:px-2 rounded-lg text-[10px] sm:text-[11px] font-bold uppercase tracking-tight flex items-center justify-center gap-1 sm:gap-1.5 transition-all duration-150 cursor-pointer whitespace-nowrap border ${
-                    isActive
-                      ? financeScope === 'staff'
-                        ? 'bg-[#8B7CFF]/20 border-[#8B7CFF]/50 text-[#C4BCFF] font-black shadow-[0_0_8px_rgba(139,124,255,0.2)]'
-                        : 'bg-secondary/15 border-secondary/40 text-secondary font-black shadow-[0_0_8px_rgba(245,158,11,0.15)]'
-                      : 'bg-transparent border-transparent text-title/70 hover:text-white hover:bg-white/[0.04]'
-                  }`}
+          {/* LINHA 5: GAVETA DESLIZANTE DE SUB-PÍLULAS DE RELATÓRIOS (Abre para baixo / fecha para cima) */}
+          <AnimatePresence initial={false}>
+            {activeTab === 'relatorios' && (
+              <motion.div
+                key="relatorios-subpills-drawer"
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: 'auto', opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+                className="w-full overflow-hidden"
+              >
+                <motion.div
+                  initial={{ y: -24, opacity: 0 }}
+                  animate={{ y: 0, opacity: 1 }}
+                  exit={{ y: -24, opacity: 0 }}
+                  transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+                  className="pt-1.5"
                 >
-                  <Icon 
-                    size={11} 
-                    className={`shrink-0 ${
-                      isActive 
-                        ? (financeScope === 'staff' ? 'text-[#C4BCFF]' : 'text-secondary')
-                        : 'text-title/60'
-                    }`} 
-                  />
-                  <span className="whitespace-nowrap select-none">{sub.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
+                  <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} w-full bg-surface/60 rounded-xl p-1 gap-1 border border-white/5 shadow-inner`}>
+                    {(isAdmin
+                      ? [
+                          { id: 'diagnostico', label: 'Geral', icon: Activity },
+                          { id: 'clientes', label: 'Clientes', icon: Users },
+                          { id: 'servicos', label: 'Serviços', icon: Scissors },
+                          { id: 'agenda', label: 'Ocupação', icon: Calendar },
+                        ]
+                      : [
+                          { id: 'servicos', label: 'Serviços', icon: Scissors },
+                          { id: 'clientes', label: 'Clientes', icon: Users },
+                          { id: 'agenda', label: 'Ocupação', icon: Calendar },
+                        ]
+                    ).map(sub => {
+                      const Icon = sub.icon;
+                      const isActive = relatoriosSubTab === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => {
+                            if (relatoriosSubTab === sub.id) {
+                              resetFinanceScroll('smooth');
+                            } else {
+                              resetFinanceScroll('instant');
+                              setRelatoriosSubTab(sub.id as any);
+                            }
+                          }}
+                          className={`w-full h-7 px-1 sm:px-2 rounded-lg text-[10px] sm:text-[11px] font-bold uppercase tracking-tight flex items-center justify-center gap-1 sm:gap-1.5 transition-all duration-150 cursor-pointer whitespace-nowrap border ${
+                            isActive
+                              ? financeScope === 'staff'
+                                ? 'bg-[#8B7CFF]/20 border-[#8B7CFF]/50 text-[#C4BCFF] font-black shadow-[0_0_8px_rgba(139,124,255,0.2)]'
+                                : 'bg-secondary/15 border-secondary/40 text-secondary font-black shadow-[0_0_8px_rgba(245,158,11,0.15)]'
+                              : 'bg-transparent border-transparent text-title/70 hover:text-white hover:bg-white/[0.04]'
+                          }`}
+                        >
+                          <Icon 
+                            size={11} 
+                            className={`shrink-0 ${
+                              isActive 
+                                ? (financeScope === 'staff' ? 'text-[#C4BCFF]' : 'text-secondary')
+                                : 'text-title/60'
+                            }`} 
+                          />
+                          <span className="whitespace-nowrap select-none">{sub.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
 
         {/* LINHA 5B: CABEÇALHO DO PROFISSIONAL CONGELADO (Quando Detalhamento de Equipe estiver ativo) */}
         {isAdmin && activeTab === 'equipe' && selectedStaffForCommission && (
@@ -3958,7 +4312,22 @@ export const CaixaView: React.FC = () => {
         >
           {activeTab === 'resumo' && renderResumo()}
           {activeTab === 'extrato' && renderExtrato()}
-          {isAdmin && activeTab === 'equipe' && renderComissoes()}
+          {isAdmin && !isSoloMode && activeTab === 'equipe' && renderComissoes()}
+          {activeTab === 'metas' && (
+            <FinanceGoalsTab
+              isSoloMode={isSoloMode}
+              isAdmin={isAdmin}
+              selectedDate={selectedDate}
+              barbershopId={activeTenant?.id || activeBarbershopId || ''}
+              appointments={appointments}
+              transactions={transactions}
+              services={services}
+              weeklySchedule={weeklySchedule}
+              activeStaff={activeStaffList}
+              financeScope={financeScope}
+              selectedStaff={selectedStaff}
+            />
+          )}
           {activeTab === 'relatorios' && renderRelatorios()}
         </motion.div>
       </div>

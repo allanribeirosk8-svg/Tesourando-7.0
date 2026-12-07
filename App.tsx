@@ -25,8 +25,9 @@ const AppContent: React.FC<{
     );
   }
 
-  // Fallback de segurança para carregamento caso o splash não esteja ativo e os dados ainda estejam carregando
-  if (!isClientRoute && (!appReady || isLoading)) {
+  // Fallback de segurança para carregamento apenas durante o boot inicial (!appReady)
+  // Uma vez que appReady é true, nunca desmontamos o HashRouter para preservar o estado das telas
+  if (!isClientRoute && !appReady) {
     return (
       <div 
         style={{ 

@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { Appointment, BarberProfile, Customer, DayConfig, ServiceItem, Staff, Tenant, StaffAvailability, Barbershop, BarbershopMember, BarbershopInvite, OnboardingState, AccessKind, UserBarbershopContext, AuthContextResult, ActiveContext, MembershipRole, TenantContext, AuthContext, SetupMode, Transaction } from '../types';
-import { normalizePhone, normalizeTime, validateBrazilianPhone, normalizeBrazilianPhoneForComparison } from '../utils/helpers';
+import { normalizePhone, normalizeTime, validateBrazilianPhone, normalizeBrazilianPhoneForComparison, getBrazilianPhoneVariants, formatPhone, phonesMatch } from '../utils/helpers';
 
 export function normalizeRequestedSlug(rawSlug: string): string {
   if (!rawSlug) return '';
@@ -516,11 +516,16 @@ export const supabaseService = {
           lastVisit: c.last_visit || undefined,
           createdAt: c.created_at || undefined,
           updatedAt: c.updated_at || undefined,
-          photos: (c.customer_photos || []).map((p: any) => ({
-            url: p.url || p.photo_url,
-            description: p.description || '',
-            date: p.date ? p.date.substring(0, 10) : ''
-          })),
+          photos: (c.customer_photos || [])
+            .map((p: any) => ({
+              url: p.photo_url || p.url || '',
+              description: p.description || '',
+              date: (p.date || p.created_at || '').substring(0, 10),
+              _sortKey: p.created_at || p.date || ''
+            }))
+            .filter((p: any) => Boolean(p.url))
+            .sort((a: any, b: any) => String(b._sortKey).localeCompare(String(a._sortKey)))
+            .map(({ url, description, date }: any) => ({ url, description, date })),
           history: [] // History is dynamically fetched and combined from appointments across all barbershop staff
         } as Customer;
       });
@@ -543,11 +548,59 @@ export const supabaseService = {
       throw new Error('Contexto da barbearia não encontrado ao salvar cliente.');
     }
 
-    const validation = validateBrazilianPhone(customer.phone);
-    if (!validation.valid) {
-      throw new Error(validation.message || 'Telefone brasileiro inválido.');
+    const rawDigits = String(customer.phone || '').replace(/\D/g, '');
+    let normalizedPhone = '';
+    if (rawDigits.length > 0) {
+      const validation = validateBrazilianPhone(customer.phone);
+      if (!validation.valid) {
+        throw new Error(validation.message || 'Telefone brasileiro inválido.');
+      }
+      normalizedPhone = validation.normalized;
     }
-    const normalizedPhone = validation.normalized;
+
+    // Caso Walk-in sem telefone: verificar se já existe pelo nome exato na barbearia
+    if (!normalizedPhone) {
+      const cleanName = (customer.name || '').trim();
+      if (!cleanName) return null;
+
+      const { data: existingByName } = await supabase
+        .from('customers')
+        .select('id, phone, phone_normalized, name, barbershop_id')
+        .eq('barbershop_id', barbershopId)
+        .ilike('name', cleanName)
+        .limit(1)
+        .maybeSingle();
+
+      if (existingByName?.id) {
+        return existingByName;
+      }
+
+      const walkInPayload: any = {
+        barbershop_id: barbershopId,
+        user_id: currentAuthId || userId,
+        phone: '',
+        phone_normalized: null,
+        name: cleanName,
+        avatar: customer.avatar ?? null,
+        cut_count: customer.cutCount ?? 0,
+        no_show_count: customer.noShowCount ?? 0,
+      };
+
+      const { data: insertedWalkIn, error: walkInErr } = await supabase
+        .from('customers')
+        .insert(walkInPayload)
+        .select()
+        .maybeSingle();
+
+      if (walkInErr) {
+        // Se a constraint UNIQUE (barbershop_id, phone) já tiver um registro com phone='', não bloquear o agendamento
+        if (walkInErr.code === '23505') {
+          return null;
+        }
+        throw walkInErr;
+      }
+      return insertedWalkIn;
+    }
 
     const payload: any = {
       barbershop_id: barbershopId,
@@ -560,15 +613,16 @@ export const supabaseService = {
       no_show_count: customer.noShowCount ?? 0
     };
 
-    // 1. Pesquisar cliente existente por barbershop_id + phone_normalized
-    const { data: existing, error: findError } = await supabase
+    // 1. Pesquisar cliente existente por barbershop_id + phone_normalized (ou telefone formatado/dígitos)
+    const { data: existingList, error: findError } = await supabase
       .from('customers')
       .select('id, phone, phone_normalized, name, barbershop_id')
       .eq('barbershop_id', barbershopId)
-      .eq('phone_normalized', normalizedPhone)
-      .maybeSingle();
+      .or(`phone_normalized.eq.${normalizedPhone},phone.eq.${normalizedPhone},phone.eq.${customer.phone}`)
+      .limit(1);
 
     if (findError) throw findError;
+    const existing = existingList?.[0];
 
     if (existing?.id) {
       // 2. Atualizar registro existente da barbearia por id + barbershop_id
@@ -598,7 +652,8 @@ export const supabaseService = {
           .from('customers')
           .select('*')
           .eq('barbershop_id', barbershopId)
-          .eq('phone_normalized', normalizedPhone)
+          .or(`phone_normalized.eq.${normalizedPhone},phone.eq.${normalizedPhone},phone.eq.${customer.phone}`)
+          .limit(1)
           .maybeSingle();
 
         if (!getErr && existingCust) {
@@ -610,7 +665,328 @@ export const supabaseService = {
 
     return data;
   },
-  async addCustomerPhoto(phone: string, photo: { url: string; description: string; date: string }) {
+  async getCustomerAppointments(
+    customerPhone: string,
+    explicitBarbershopId?: string
+  ): Promise<Array<{
+    id: string;
+    date: string;
+    time: string;
+    service: string;
+    price: number;
+    status: 'completed' | 'no-show';
+    phone: string;
+    clientName?: string;
+  }>> {
+    const sessionRes = await supabase.auth.getSession();
+    const currentAuthId = sessionRes?.data?.session?.user?.id;
+    const userId = currentAuthId || await this.getUserId();
+    if (!userId) return [];
+
+    let barbershopId = explicitBarbershopId;
+    if (!barbershopId) {
+      const ctx = await this.resolveTenantContext(userId);
+      barbershopId = ctx.barbershopId || undefined;
+    }
+
+    const variants = getBrazilianPhoneVariants(customerPhone);
+    if (variants.length === 0) return [];
+
+    let aptQuery = supabase
+      .from('appointments')
+      .select('id, date, time, service, price, status, phone, client_name')
+      .in('phone', variants)
+      .in('status', ['completed', 'no-show'])
+      .order('date', { ascending: false })
+      .order('time', { ascending: false });
+
+    if (barbershopId) {
+      aptQuery = aptQuery.eq('barbershop_id', barbershopId);
+    } else {
+      const tenantId = await this.getTenantIdForUser(userId);
+      const memberIds = await this.getTenantMemberIds(tenantId);
+      aptQuery = aptQuery.in('user_id', memberIds);
+    }
+
+    const { data, error } = await aptQuery;
+    if (error) throw error;
+
+    let rows = data || [];
+
+    // Fallback scan if exotic formatting (e.g. spaces/hyphens) prevented exact IN match
+    if (rows.length === 0 && barbershopId) {
+      const { data: allShopCompleted } = await supabase
+        .from('appointments')
+        .select('id, date, time, service, price, status, phone, client_name')
+        .eq('barbershop_id', barbershopId)
+        .in('status', ['completed', 'no-show'])
+        .order('date', { ascending: false })
+        .order('time', { ascending: false })
+        .limit(500);
+
+      if (allShopCompleted && allShopCompleted.length > 0) {
+        rows = allShopCompleted.filter((r: any) => phonesMatch(r.phone, customerPhone));
+      }
+    }
+
+    return rows.map((apt: any) => ({
+      id: apt.id,
+      date: apt.date ? String(apt.date).substring(0, 10) : '',
+      time: apt.time ? String(apt.time).substring(0, 5) : '',
+      service: apt.status === 'no-show' ? 'Falta registrada' : (apt.service || 'Atendimento'),
+      price: apt.status === 'no-show' ? 0 : Number(apt.price || 0),
+      status: apt.status as 'completed' | 'no-show',
+      phone: apt.phone || customerPhone,
+      clientName: apt.client_name
+    }));
+  },
+
+  async getCustomerPhotos(params: {
+    customerId?: string;
+    customerPhone: string;
+    barbershopId?: string;
+  }): Promise<Array<{ url: string; description: string; date: string }>> {
+    const sessionRes = await supabase.auth.getSession();
+    const currentAuthId = sessionRes?.data?.session?.user?.id;
+    const userId = currentAuthId || await this.getUserId();
+    if (!userId) return [];
+
+    let barbershopId = params.barbershopId;
+    if (!barbershopId) {
+      const ctx = await this.resolveTenantContext(userId);
+      barbershopId = ctx.barbershopId || undefined;
+    }
+
+    const variants = getBrazilianPhoneVariants(params.customerPhone);
+    const normalizedPhone = normalizePhone(params.customerPhone);
+
+    // 1. Resolve customer_id reliably (works on both canonical multitenant and legacy schemas)
+    let resolvedCustomerId = params.customerId || null;
+    if (!resolvedCustomerId && barbershopId && (normalizedPhone || variants.length > 0)) {
+      const { data: custByNorm } = await supabase
+        .from('customers')
+        .select('id')
+        .eq('barbershop_id', barbershopId)
+        .eq('phone_normalized', normalizedPhone)
+        .maybeSingle();
+
+      if (custByNorm?.id) {
+        resolvedCustomerId = custByNorm.id;
+      } else if (variants.length > 0) {
+        const { data: custByVar } = await supabase
+          .from('customers')
+          .select('id')
+          .eq('barbershop_id', barbershopId)
+          .in('phone', variants)
+          .limit(1)
+          .maybeSingle();
+        if (custByVar?.id) {
+          resolvedCustomerId = custByVar.id;
+        }
+      }
+    }
+
+    const collectedRows: any[] = [];
+    const seenKeys = new Set<string>();
+    const addRows = (rows: any[] | null | undefined) => {
+      if (!rows) return;
+      for (const row of rows) {
+        const photoUrl = row.photo_url || row.url || '';
+        if (!photoUrl) continue;
+        const dedupeKey = row.id ? String(row.id) : `${photoUrl.slice(0, 80)}_${row.created_at || row.date || ''}`;
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey);
+          collectedRows.push(row);
+        }
+      }
+    };
+
+    // 2. Primary query by customer_id (canonical multitenant schema: id, barbershop_id, customer_id, photo_url, created_at)
+    if (resolvedCustomerId) {
+      let byIdQuery = supabase
+        .from('customer_photos')
+        .select('*')
+        .eq('customer_id', resolvedCustomerId)
+        .order('created_at', { ascending: false });
+
+      if (barbershopId) {
+        byIdQuery = byIdQuery.eq('barbershop_id', barbershopId);
+      }
+
+      const { data: byIdData, error: byIdError } = await byIdQuery;
+      if (!byIdError && byIdData) {
+        addRows(byIdData);
+      } else if (byIdError) {
+        // Retry without created_at order if a legacy table only has date
+        let fallbackById = supabase
+          .from('customer_photos')
+          .select('*')
+          .eq('customer_id', resolvedCustomerId);
+        if (barbershopId) fallbackById = fallbackById.eq('barbershop_id', barbershopId);
+        const { data: fbData } = await fallbackById;
+        addRows(fbData);
+      }
+    }
+
+    // 3. Secondary query by customer_phone variants (for legacy rows without customer_id; silently skips if column doesn't exist)
+    if (variants.length > 0) {
+      let byPhoneQuery = supabase
+        .from('customer_photos')
+        .select('*')
+        .in('customer_phone', variants);
+      if (barbershopId) {
+        byPhoneQuery = byPhoneQuery.eq('barbershop_id', barbershopId);
+      }
+      const { data: byPhoneData, error: byPhoneError } = await byPhoneQuery;
+      if (!byPhoneError && byPhoneData) {
+        addRows(byPhoneData);
+      }
+    }
+
+    // Sort newest first using created_at or date
+    collectedRows.sort((a, b) => {
+      const dateA = String(a.created_at || a.date || '');
+      const dateB = String(b.created_at || b.date || '');
+      return dateB.localeCompare(dateA);
+    });
+
+    return collectedRows.map((p: any) => ({
+      url: p.photo_url || p.url || '',
+      description: p.description || '',
+      date: (p.date || p.created_at || '').substring(0, 10)
+    }));
+  },
+
+  async reconcileCustomerMetrics(
+    phone: string,
+    fallbackName?: string,
+    explicitBarbershopId?: string
+  ): Promise<{
+    customerId?: string;
+    cutCount: number;
+    noShowCount: number;
+    totalVisits: number;
+    totalSpent: number;
+    lastVisit?: string;
+    history: Array<{ date: string; time: string; service: string; price: number; status: 'completed' | 'no-show' }>;
+  } | null> {
+    try {
+      const sessionRes = await supabase.auth.getSession();
+      const currentAuthId = sessionRes?.data?.session?.user?.id;
+      const userId = currentAuthId || await this.getUserId();
+      if (!userId) return null;
+
+      let barbershopId = explicitBarbershopId;
+      if (!barbershopId) {
+        const ctx = await this.resolveTenantContext(userId);
+        barbershopId = ctx.barbershopId || undefined;
+      }
+      if (!barbershopId) return null;
+
+      const validation = validateBrazilianPhone(phone);
+      const normalizedPhone = validation.valid ? validation.normalized : normalizePhone(phone);
+      if (!normalizedPhone) return null;
+
+      const variants = getBrazilianPhoneVariants(phone);
+      const appointments = await this.getCustomerAppointments(phone, barbershopId);
+
+      const completed = appointments.filter(a => a.status === 'completed');
+      const noShows = appointments.filter(a => a.status === 'no-show');
+
+      const cutCount = completed.length;
+      const noShowCount = noShows.length;
+      const totalVisits = cutCount;
+      const totalSpent = completed.reduce((sum, a) => sum + Number(a.price || 0), 0);
+      const lastVisit = completed.length > 0 ? completed[0].date : undefined;
+
+      // Locate existing customer by phone_normalized or phone variants
+      let existingCustomer: { id: string; name?: string; phone?: string } | null = null;
+      const { data: custByNorm } = await supabase
+        .from('customers')
+        .select('id, name, phone')
+        .eq('barbershop_id', barbershopId)
+        .eq('phone_normalized', normalizedPhone)
+        .maybeSingle();
+
+      if (custByNorm?.id) {
+        existingCustomer = custByNorm;
+      } else if (variants.length > 0) {
+        const { data: custByVar } = await supabase
+          .from('customers')
+          .select('id, name, phone')
+          .eq('barbershop_id', barbershopId)
+          .in('phone', variants)
+          .limit(1)
+          .maybeSingle();
+        if (custByVar?.id) {
+          existingCustomer = custByVar;
+        }
+      }
+
+      let customerId: string | undefined = existingCustomer?.id;
+
+      if (existingCustomer?.id) {
+        const updatePayload: any = {
+          cut_count: cutCount,
+          no_show_count: noShowCount,
+          total_visits: totalVisits,
+          total_spent: totalSpent,
+          updated_at: new Date().toISOString()
+        };
+        if (lastVisit) {
+          updatePayload.last_visit = lastVisit;
+        }
+        const { error: updErr } = await supabase
+          .from('customers')
+          .update(updatePayload)
+          .eq('id', existingCustomer.id)
+          .eq('barbershop_id', barbershopId);
+
+        if (updErr) {
+          // Fallback without optional columns if schema differs
+          await supabase
+            .from('customers')
+            .update({ cut_count: cutCount, no_show_count: noShowCount })
+            .eq('id', existingCustomer.id)
+            .eq('barbershop_id', barbershopId);
+        }
+      } else if (validation.valid) {
+        const created = await this.saveCustomer({
+          phone: formatPhone(phone) || phone,
+          name: fallbackName || appointments[0]?.clientName || 'Cliente',
+          cutCount,
+          noShowCount,
+          totalVisits,
+          totalSpent,
+          lastVisit,
+          photos: [],
+          history: []
+        });
+        customerId = (created as any)?.id;
+      }
+
+      return {
+        customerId,
+        cutCount,
+        noShowCount,
+        totalVisits,
+        totalSpent,
+        lastVisit,
+        history: appointments.map(a => ({
+          date: a.date,
+          time: a.time,
+          service: a.service,
+          price: a.price,
+          status: a.status
+        }))
+      };
+    } catch (err) {
+      console.warn('[reconcileCustomerMetrics] Falha não-bloqueante ao sincronizar métricas do cliente:', err);
+      return null;
+    }
+  },
+
+  async addCustomerPhoto(phone: string, photo: { url: string; description: string; date: string }, fallbackName?: string) {
     const sessionRes = await supabase.auth.getSession();
     const currentAuthId = sessionRes?.data?.session?.user?.id;
     const userId = currentAuthId || await this.getUserId();
@@ -627,31 +1003,115 @@ export const supabaseService = {
       throw new Error(validation.message || 'Telefone inválido para foto de cliente.');
     }
     const normalizedPhone = validation.normalized;
+    const variants = getBrazilianPhoneVariants(phone);
 
-    // Buscar customer_id da barbearia se existir
-    const { data: cust } = await supabase
+    // 1. Buscar customer_id da barbearia por phone_normalized ou variantes de telefone
+    let customerId: string | null = null;
+    const { data: custByNorm } = await supabase
       .from('customers')
       .select('id')
       .eq('barbershop_id', barbershopId)
       .eq('phone_normalized', normalizedPhone)
       .maybeSingle();
 
-    const customerId: string | null = cust?.id || null;
-
-    const payload: any = {
-      barbershop_id: barbershopId,
-      customer_phone: phone,
-      user_id: userId,
-      url: photo.url,
-      description: photo.description || '',
-      date: photo.date || new Date().toISOString()
-    };
-    if (customerId) {
-      payload.customer_id = customerId;
+    if (custByNorm?.id) {
+      customerId = custByNorm.id;
+    } else if (variants.length > 0) {
+      const { data: custByVar } = await supabase
+        .from('customers')
+        .select('id')
+        .eq('barbershop_id', barbershopId)
+        .in('phone', variants)
+        .limit(1)
+        .maybeSingle();
+      if (custByVar?.id) {
+        customerId = custByVar.id;
+      }
     }
 
-    const { error } = await supabase.from('customer_photos').insert(payload as any);
-    if (error) throw error;
+    // 2. Se o cliente ainda não existir na tabela customers, criar automaticamente para vincular customer_id
+    if (!customerId) {
+      try {
+        const savedCustomer = await this.saveCustomer({
+          phone: formatPhone(phone) || phone,
+          name: fallbackName || 'Cliente',
+          cutCount: 0,
+          noShowCount: 0,
+          photos: [],
+          history: []
+        });
+        customerId = (savedCustomer as any)?.id || null;
+      } catch (createCustErr) {
+        console.warn('[addCustomerPhoto] Não foi possível criar cliente automaticamente:', createCustErr);
+      }
+    }
+
+    const isMissingColumnError = (err: any) => {
+      if (!err) return false;
+      const code = String(err.code || '');
+      const msg = String(err.message || err.details || '').toLowerCase();
+      return (
+        code === 'PGRST204' ||
+        code === '42703' ||
+        msg.includes('schema cache') ||
+        msg.includes('could not find the') ||
+        (msg.includes('column') && msg.includes('does not exist'))
+      );
+    };
+
+    const isoDate = photo.date || new Date().toISOString();
+
+    // 3. Tentar inserção compatível com ambos os schemas (multitenant definitivo + legado migrado)
+    const candidatePayloads: Array<Record<string, any>> = [
+      // Tentativa 1: Schema completo híbrido (tabelas migradas com photo_url + url + description + date + customer_phone)
+      {
+        barbershop_id: barbershopId,
+        ...(customerId ? { customer_id: customerId } : {}),
+        photo_url: photo.url,
+        url: photo.url,
+        customer_phone: normalizedPhone,
+        user_id: userId,
+        description: photo.description || '',
+        date: isoDate
+      },
+      // Tentativa 2: Schema multitenant com description opcional
+      {
+        barbershop_id: barbershopId,
+        ...(customerId ? { customer_id: customerId } : {}),
+        photo_url: photo.url,
+        description: photo.description || ''
+      },
+      // Tentativa 3: Schema multitenant canônico (id, barbershop_id, customer_id, photo_url, created_at)
+      {
+        barbershop_id: barbershopId,
+        ...(customerId ? { customer_id: customerId } : {}),
+        photo_url: photo.url
+      },
+      // Tentativa 4: Schema puramente legado sem photo_url
+      {
+        barbershop_id: barbershopId,
+        ...(customerId ? { customer_id: customerId } : {}),
+        customer_phone: normalizedPhone,
+        user_id: userId,
+        url: photo.url,
+        description: photo.description || '',
+        date: isoDate
+      }
+    ];
+
+    let lastError: any = null;
+    for (const payload of candidatePayloads) {
+      const { error } = await supabase.from('customer_photos').insert(payload as any);
+      if (!error) {
+        return;
+      }
+      lastError = error;
+      if (!isMissingColumnError(error)) {
+        throw error;
+      }
+    }
+
+    if (lastError) throw lastError;
   },
   async updateCustomer(oldPhone: string, customer: Customer) {
     const sessionRes = await supabase.auth.getSession();
@@ -1086,10 +1546,13 @@ export const supabaseService = {
       throw new Error("Selecione ao menos um serviço para o agendamento.");
     }
 
+    const cleanDigits = (params.clientPhone || '').replace(/\D/g, '');
+    const rpcPhone = cleanDigits.length >= 8 ? cleanDigits : '00000000000';
+
     const { data, error } = await supabase.rpc('create_my_appointment', {
       p_barbershop_id: params.barbershopId,
       p_client_name: params.clientName.trim(),
-      p_client_phone: params.clientPhone.replace(/\D/g, ''),
+      p_client_phone: rpcPhone,
       p_service_ids: params.serviceIds,
       p_date: params.date,
       p_time: normalizeTime(params.time),
@@ -1110,6 +1573,9 @@ export const supabaseService = {
       throw new Error(`[createMyAppointment] Servidor retornou ID não-UUID: "${rawApt.id}".`);
     }
 
+    const returnedPhone =
+      rawApt.phone === '00000000000' || !cleanDigits ? '' : rawApt.phone || params.clientPhone;
+
     return {
       id: rawApt.id,
       tenantId: rawApt.barbershop_id,
@@ -1118,7 +1584,7 @@ export const supabaseService = {
       date: rawApt.date ? rawApt.date.substring(0, 10) : params.date,
       time: normalizeTime(rawApt.time),
       clientName: rawApt.client_name,
-      phone: rawApt.phone,
+      phone: returnedPhone,
       service: rawApt.service,
       price: Number(rawApt.price),
       duration: Number(rawApt.duration),
@@ -1150,24 +1616,29 @@ export const supabaseService = {
     }
 
     const res = (typeof data === 'string' ? JSON.parse(data) : data) as any;
-    const rawApt = res.appointment || res;
+    const rawApt = res.appointment && typeof res.appointment === 'object' ? res.appointment : null;
 
-    const formattedApt: Appointment = {
-      id: rawApt.id || appointmentId,
-      tenantId: rawApt.barbershop_id,
-      staffId: rawApt.staff_id ?? null,
-      userId: rawApt.user_id,
-      date: rawApt.date ? rawApt.date.substring(0, 10) : '',
-      time: normalizeTime(rawApt.time || '12:00'),
-      clientName: rawApt.client_name,
-      phone: rawApt.phone,
-      service: rawApt.service,
-      price: Number(rawApt.price || 0),
-      duration: Number(rawApt.duration || 30),
-      status: 'completed',
-      observation: rawApt.observation,
-      createdAt: rawApt.created_at ? new Date(rawApt.created_at).getTime() : Date.now()
-    };
+    const formattedApt: Appointment = rawApt && rawApt.date
+      ? {
+          id: rawApt.id || appointmentId,
+          tenantId: rawApt.barbershop_id,
+          staffId: rawApt.staff_id ?? null,
+          userId: rawApt.user_id,
+          date: String(rawApt.date).substring(0, 10),
+          time: normalizeTime(rawApt.time || '12:00'),
+          clientName: rawApt.client_name,
+          phone: rawApt.phone,
+          service: rawApt.service,
+          price: Number(rawApt.price || 0),
+          duration: Number(rawApt.duration || 30),
+          status: 'completed',
+          observation: rawApt.observation,
+          createdAt: rawApt.created_at ? new Date(rawApt.created_at).getTime() : Date.now()
+        }
+      : ({
+          id: appointmentId,
+          status: 'completed',
+        } as Appointment);
 
     let formattedTx: Transaction | undefined;
     if (res.transaction) {
@@ -2708,54 +3179,157 @@ export const supabaseService = {
     }
   },
 
-  async getNotifications(tenantId: string, role: 'admin_owner' | 'staff' | 'client', staffUserId?: string | null): Promise<any[]> {
+  mapDbNotificationToApp(n: any, tenantId: string, staffMap?: Map<string, string>): any {
+    const rawData = n.data && typeof n.data === 'object' ? n.data : {};
+    const resolvedStaffId = n.staff_id || rawData.staff_id || rawData.staffId || null;
+    const resolvedStaffName =
+      rawData.staff_name ||
+      rawData.staffName ||
+      (resolvedStaffId && staffMap?.get(resolvedStaffId)) ||
+      null;
+
+    const normalizedData = {
+      ...rawData,
+      appointment_id: rawData.appointment_id || rawData.appointmentId,
+      appointmentId: rawData.appointmentId || rawData.appointment_id,
+      client_name: rawData.client_name || rawData.clientName,
+      clientName: rawData.clientName || rawData.client_name,
+      client_phone: rawData.client_phone || rawData.clientPhone || rawData.phone,
+      clientPhone: rawData.clientPhone || rawData.client_phone || rawData.phone,
+      staff_id: resolvedStaffId,
+      staffId: resolvedStaffId,
+      staff_name: resolvedStaffName,
+      staffName: resolvedStaffName,
+      service_name: rawData.service_name || rawData.service || rawData.serviceName,
+      serviceName: rawData.serviceName || rawData.service_name || rawData.service,
+      date: rawData.date ? String(rawData.date).substring(0, 10) : undefined,
+      time: rawData.time ? String(rawData.time).substring(0, 5) : undefined,
+      price: rawData.price !== undefined ? Number(rawData.price) : undefined,
+    };
+
+    const isHighPriority =
+      n.type === 'appointment_cancelled' ||
+      n.type === 'no_show_alert' ||
+      rawData.priority === 'high';
+
+    return {
+      id: n.id,
+      tenantId: n.barbershop_id || tenantId,
+      staffId: resolvedStaffId,
+      title: n.title,
+      message: n.body || n.message || '',
+      type: n.type,
+      read: Boolean(n.read),
+      createdAt: n.created_at ? new Date(n.created_at).getTime() : Date.now(),
+      priority: isHighPriority ? 'high' : 'medium',
+      expiresAt: null,
+      groupKey: n.group_key || null,
+      groupCount: n.group_count || 1,
+      data: normalizedData,
+      meta: normalizedData,
+    };
+  },
+
+  async getNotifications(
+    tenantId: string,
+    role: 'admin_owner' | 'owner' | 'admin' | 'staff' | 'client',
+    staffProfileId?: string | null
+  ): Promise<any[]> {
     if (isNetworkOffline) return [];
     try {
-      if (role === 'client') return [];
+      if (role === 'client' || !tenantId) return [];
 
       const loggedInUserId = await this.getUserId();
       if (!loggedInUserId) return [];
 
+      const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+      // Carregar mapa de staff_profiles da barbearia para resolver staff_name e escopo do barbeiro logado
+      const { data: staffRows } = await supabase
+        .from('staff_profiles')
+        .select('id, name, user_id')
+        .eq('barbershop_id', tenantId);
+
+      const staffMap = new Map<string, string>();
+      let myStaffProfileId: string | null = staffProfileId || null;
+
+      (staffRows || []).forEach((s: any) => {
+        if (s.id && s.name) {
+          staffMap.set(s.id, s.name);
+        }
+        if (!myStaffProfileId && s.user_id && s.user_id === loggedInUserId) {
+          myStaffProfileId = s.id;
+        }
+      });
+
+      // Se staffProfileId passado for na verdade o user_id, converter para o staff_profiles.id real
+      if (myStaffProfileId && !staffMap.has(myStaffProfileId)) {
+        const matchedByUserId = (staffRows || []).find((s: any) => s.user_id === myStaffProfileId);
+        if (matchedByUserId?.id) {
+          myStaffProfileId = matchedByUserId.id;
+        }
+      }
+
       const { data, error } = await supabase
         .from('notifications')
         .select('*')
-        .eq('user_id', loggedInUserId)
+        .eq('barbershop_id', tenantId)
         .order('created_at', { ascending: false })
-        .limit(100);
+        .limit(60);
 
       if (error) throw error;
 
-      return (data || []).map((n: any) => ({
-        id: n.id,
-        tenantId: tenantId,
-        staffId: null,
-        title: n.title,
-        message: n.body,
-        type: n.type,
-        read: n.read,
-        createdAt: new Date(n.created_at).getTime(),
-        priority: 'medium',
-        expiresAt: null,
-        groupKey: n.group_key,
-        groupCount: n.group_count || 1,
-        meta: n.data || {}
-      }));
+      const mapped = (data || []).map((n: any) => this.mapDbNotificationToApp(n, tenantId, staffMap));
+
+      // Deduplicação estrita por id e por (appointment_id + semanticType)
+      const getSemanticCategory = (type?: string) => {
+        if (!type) return 'info';
+        if (['new_appointment', 'appointment_created', 'appointment_confirmed'].includes(type)) {
+          return 'new_appointment';
+        }
+        return type;
+      };
+
+      const seenIds = new Set<string>();
+      const seenAptSemantic = new Set<string>();
+      const deduplicated: any[] = [];
+
+      for (const item of mapped) {
+        if (!item?.id || seenIds.has(item.id)) continue;
+        const aptId = item.data?.appointment_id || item.data?.appointmentId || item.meta?.appointment_id || item.meta?.appointmentId;
+        if (aptId) {
+          const semKey = `${aptId}::${getSemanticCategory(item.type)}`;
+          if (seenAptSemantic.has(semKey)) continue;
+          seenAptSemantic.add(semKey);
+        }
+        seenIds.add(item.id);
+        deduplicated.push(item);
+      }
+
+      if (role === 'staff') {
+        return deduplicated.filter((n: any) => {
+          if (!n.staffId) return true; // Aviso geral da barbearia
+          if (myStaffProfileId && n.staffId === myStaffProfileId) return true;
+          if (staffProfileId && n.staffId === staffProfileId) return true;
+          return false;
+        });
+      }
+
+      return deduplicated;
     } catch (err: any) {
-      // Se a tabela não existir, usamos o fallback do localStorage de forma transparente
-      if (err?.message?.includes('relation "notifications" does not exist') || err?.message?.includes('does not exist')) {
+      if (
+        err?.message?.includes('relation "notifications" does not exist') ||
+        err?.message?.includes('does not exist')
+      ) {
         const localKey = `meucorte_notifications_${tenantId}`;
         try {
           const stored = localStorage.getItem(localKey);
           if (!stored) return [];
           const all: any[] = JSON.parse(stored);
           const now = Date.now();
-          
-          let filtered = all.filter((n: any) => !n.expiresAt || n.expiresAt > now);
-          
-          if (role === 'staff' && staffUserId) {
-            return filtered.filter(n => !n.staffId || n.staffId === staffUserId);
-          } else if (role === 'client') {
-            return [];
+          const filtered = all.filter((n: any) => !n.expiresAt || n.expiresAt > now);
+          if (role === 'staff' && staffProfileId) {
+            return filtered.filter((n) => !n.staffId || n.staffId === staffProfileId);
           }
           return filtered;
         } catch {
@@ -2766,85 +3340,152 @@ export const supabaseService = {
     }
   },
 
-  async addNotification(n: { tenantId: string; staffId?: string | null; title: string; message: string; type: string; meta?: any; priority?: 'high' | 'medium' | 'low'; expiresAt?: number | null; groupKey?: string | null; }) {
-    if (isNetworkOffline) return;
-    try {
-      if (!n.tenantId) return;
+  async addNotification(n: {
+    tenantId: string;
+    staffId?: string | null;
+    title: string;
+    message: string;
+    type: string;
+    meta?: any;
+    data?: any;
+    priority?: 'high' | 'medium' | 'low';
+    expiresAt?: number | null;
+    groupKey?: string | null;
+  }): Promise<any | null> {
+    if (!n.tenantId) return null;
 
-      // Determine target user_id (isolation is by user_id)
-      let targetUserId = n.tenantId; // default to tenant/owner UUID
+    if (isNetworkOffline) {
+      const localKey = `meucorte_notifications_${n.tenantId}`;
+      try {
+        const stored = localStorage.getItem(localKey) || '[]';
+        const all = JSON.parse(stored);
+        const mergedData = { ...(n.meta || {}), ...(n.data || {}), staff_id: n.staffId || null };
+        const newNotif = {
+          id: crypto.randomUUID(),
+          tenantId: n.tenantId,
+          staffId: n.staffId || null,
+          title: n.title,
+          message: n.message,
+          type: n.type,
+          read: false,
+          createdAt: Date.now(),
+          priority: n.priority || 'medium',
+          expiresAt: n.expiresAt,
+          groupKey: n.groupKey,
+          groupCount: 1,
+          data: mergedData,
+          meta: mergedData,
+        };
+        all.unshift(newNotif);
+        localStorage.setItem(localKey, JSON.stringify(all.slice(0, 60)));
+        return newNotif;
+      } catch {
+        return null;
+      }
+    }
+
+    try {
+      const loggedInUserId = await this.getUserId();
+      let targetUserId = loggedInUserId || n.tenantId;
+      let resolvedStaffName: string | null =
+        n.data?.staff_name || n.meta?.staff_name || n.data?.staffName || n.meta?.staffName || null;
+
       if (n.staffId) {
-        // Find staff user_id
         const { data: staffData } = await supabase
           .from('staff_profiles')
-          .select('user_id')
+          .select('user_id, name')
           .eq('id', n.staffId)
           .maybeSingle();
         if (staffData?.user_id) {
           targetUserId = staffData.user_id;
-        } else {
-          targetUserId = n.staffId;
+        }
+        if (!resolvedStaffName && staffData?.name) {
+          resolvedStaffName = staffData.name;
         }
       }
 
-      // Call the rpc function on supabase
-      const { error } = await supabase.rpc('add_or_group_notification', {
-        p_user_id: targetUserId,
-        p_title: n.title,
-        p_body: n.message,
-        p_type: n.type,
-        p_data: n.meta || {},
-        p_group_key: n.groupKey || null
-      });
+      const rawMeta = { ...(n.meta || {}), ...(n.data || {}) };
+      const appointmentId = rawMeta.appointment_id || rawMeta.appointmentId || null;
 
-      if (error) {
-        throw error;
-      }
-    } catch (err: any) {
-      if (
-        err?.message?.includes('relation "notifications" does not exist') ||
-        err?.message?.includes('does not exist') ||
-        err?.message?.includes('function "add_or_group_notification" does not exist') ||
-        err?.message?.includes('not allowed')
-      ) {
-        const localKey = `meucorte_notifications_${n.tenantId}`;
-        try {
-          const stored = localStorage.getItem(localKey) || '[]';
-          const all = JSON.parse(stored);
+      // Evitar duplicação caso a trigger trg_notify_appointment_events já tenha criado o registro (sem depender do relógio local)
+      if (appointmentId) {
+        const { data: recentExisting } = await supabase
+          .from('notifications')
+          .select('*')
+          .eq('barbershop_id', n.tenantId)
+          .order('created_at', { ascending: false })
+          .limit(30);
 
-          if (n.groupKey) {
-            const existingGroup = all.find((x: any) => x.groupKey === n.groupKey && !x.read && (x.staffId === n.staffId || (!x.staffId && !n.staffId)));
-            if (existingGroup) {
-              existingGroup.groupCount = (existingGroup.groupCount || 1) + 1;
-              existingGroup.createdAt = Date.now();
-              existingGroup.meta = { ...existingGroup.meta, ...n.meta, lastGroupUpdate: Date.now() };
-              localStorage.setItem(localKey, JSON.stringify(all.slice(0, 100)));
-              return;
-            }
+        const duplicate = (recentExisting || []).find((row: any) => {
+          const rowAptId = row.data?.appointment_id || row.data?.appointmentId;
+          if (rowAptId !== appointmentId) return false;
+          if (n.type === 'appointment_cancelled' && row.type === 'appointment_cancelled') return true;
+          if (
+            ['new_appointment', 'appointment_created', 'appointment_confirmed'].includes(n.type) &&
+            ['new_appointment', 'appointment_created', 'appointment_confirmed'].includes(row.type)
+          ) {
+            return true;
           }
+          return row.type === n.type;
+        });
 
-          all.unshift({
-            id: crypto.randomUUID(),
-            tenantId: n.tenantId,
-            staffId: n.staffId || null,
-            title: n.title,
-            message: n.message,
-            type: n.type,
-            read: false,
-            createdAt: Date.now(),
-            priority: n.priority || 'medium',
-            expiresAt: n.expiresAt,
-            groupKey: n.groupKey,
-            groupCount: 1,
-            meta: n.meta || {}
-          });
-          localStorage.setItem(localKey, JSON.stringify(all.slice(0, 100))); // Manter últimas 100
-        } catch (e) {
-          console.warn('Erro ao salvar notificação localmente:', e);
+        if (duplicate) {
+          return this.mapDbNotificationToApp(duplicate, n.tenantId);
         }
-        return;
       }
+
+      const payloadData = {
+        ...rawMeta,
+        appointment_id: appointmentId || undefined,
+        appointmentId: appointmentId || undefined,
+        client_name: rawMeta.client_name || rawMeta.clientName || undefined,
+        client_phone: rawMeta.client_phone || rawMeta.clientPhone || undefined,
+        staff_id: n.staffId || rawMeta.staff_id || rawMeta.staffId || null,
+        staff_name: resolvedStaffName || undefined,
+        service_name: rawMeta.service_name || rawMeta.serviceName || rawMeta.service || undefined,
+        date: rawMeta.date || undefined,
+        time: rawMeta.time || undefined,
+        price: rawMeta.price !== undefined ? rawMeta.price : undefined,
+        priority: n.priority || 'medium',
+      };
+
+      const insertPayload: any = {
+        barbershop_id: n.tenantId,
+        staff_id: n.staffId || null,
+        user_id: targetUserId,
+        type: n.type,
+        title: n.title,
+        body: n.message,
+        data: payloadData,
+        read: false,
+      };
+
+      let { data: inserted, error } = await supabase
+        .from('notifications')
+        .insert(insertPayload)
+        .select('*')
+        .maybeSingle();
+
+      // Fallback caso a coluna staff_id ainda não exista na instância remota
+      if (error && String(error.message || '').includes('staff_id')) {
+        const { staff_id: _omit, ...fallbackPayload } = insertPayload;
+        const retryRes = await supabase
+          .from('notifications')
+          .insert(fallbackPayload)
+          .select('*')
+          .maybeSingle();
+        inserted = retryRes.data;
+        error = retryRes.error;
+      }
+
+      if (error) throw error;
+      if (inserted) {
+        return this.mapDbNotificationToApp(inserted, n.tenantId);
+      }
+      return null;
+    } catch (err: any) {
       handleNetworkError('addNotification', err, null);
+      return null;
     }
   },
 
@@ -2871,13 +3512,30 @@ export const supabaseService = {
     }
   },
 
-  async markAllNotificationsAsRead(tenantId: string, role: 'admin_owner' | 'staff' | 'client', staffUserId?: string | null) {
+  async markAllNotificationsAsRead(
+    tenantId: string,
+    role: 'admin_owner' | 'owner' | 'admin' | 'staff' | 'client',
+    staffProfileId?: string | null,
+    targetIds?: string[]
+  ) {
     if (isNetworkOffline) return;
     try {
       if (!tenantId) return;
-      const loggedInUserId = await this.getUserId();
-      if (!loggedInUserId) return;
-      const { error } = await supabase.from('notifications').update({ read: true }).eq('user_id', loggedInUserId).eq('read', false);
+
+      if (Array.isArray(targetIds) && targetIds.length > 0) {
+        const { error } = await supabase
+          .from('notifications')
+          .update({ read: true })
+          .in('id', targetIds);
+        if (error) throw error;
+        return;
+      }
+
+      const { error } = await supabase
+        .from('notifications')
+        .update({ read: true })
+        .eq('barbershop_id', tenantId)
+        .eq('read', false);
       if (error) throw error;
     } catch (err: any) {
       if (err?.message?.includes('relation "notifications" does not exist') || err?.message?.includes('does not exist')) {
@@ -2893,6 +3551,38 @@ export const supabaseService = {
         return;
       }
       handleNetworkError('markAllNotificationsAsRead', err, null);
+    }
+  },
+
+  async clearReadNotifications(tenantId: string, readIds?: string[]) {
+    if (isNetworkOffline) return;
+    try {
+      if (!tenantId) return;
+      if (Array.isArray(readIds) && readIds.length > 0) {
+        const { error } = await supabase
+          .from('notifications')
+          .delete()
+          .in('id', readIds);
+        if (error) throw error;
+        return;
+      }
+      const { error } = await supabase
+        .from('notifications')
+        .delete()
+        .eq('barbershop_id', tenantId)
+        .eq('read', true);
+      if (error) throw error;
+    } catch (err: any) {
+      const localKey = `meucorte_notifications_${tenantId}`;
+      try {
+        const stored = localStorage.getItem(localKey);
+        if (stored) {
+          const all = JSON.parse(stored);
+          const updated = all.filter((n: any) => !n.read);
+          localStorage.setItem(localKey, JSON.stringify(updated));
+        }
+      } catch {}
+      handleNetworkError('clearReadNotifications', err, null);
     }
   },
 
@@ -4433,6 +5123,151 @@ export const supabaseService = {
         console.error('Erro na criação direta de funcionário:', err);
       }
       throw err;
+    }
+  },
+
+  async getFinancialGoal(
+    barbershopId: string,
+    monthKey: string
+  ): Promise<{ monthlyGoal: number; expenseLimit: number | null; inherited?: boolean }> {
+    const monthCacheKey = `tesourando_finance_goal_${barbershopId}_${monthKey}`;
+    const latestCacheKey = `tesourando_finance_goal_latest_${barbershopId}`;
+
+    const readLocal = (): { monthlyGoal: number; expenseLimit: number | null; inherited?: boolean } | null => {
+      try {
+        const rawMonth = localStorage.getItem(monthCacheKey);
+        if (rawMonth) {
+          const parsed = JSON.parse(rawMonth);
+          if (typeof parsed?.monthlyGoal === 'number' && parsed.monthlyGoal > 0) {
+            return {
+              monthlyGoal: parsed.monthlyGoal,
+              expenseLimit: typeof parsed?.expenseLimit === 'number' && parsed.expenseLimit > 0 ? parsed.expenseLimit : null,
+              inherited: false
+            };
+          }
+        }
+        const rawLatest = localStorage.getItem(latestCacheKey);
+        if (rawLatest) {
+          const parsed = JSON.parse(rawLatest);
+          if (typeof parsed?.monthlyGoal === 'number' && parsed.monthlyGoal > 0) {
+            return {
+              monthlyGoal: parsed.monthlyGoal,
+              expenseLimit: typeof parsed?.expenseLimit === 'number' && parsed.expenseLimit > 0 ? parsed.expenseLimit : null,
+              inherited: true
+            };
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+      return null;
+    };
+
+    const localFallback = readLocal();
+
+    if (!barbershopId || isNetworkOffline) {
+      return localFallback || { monthlyGoal: 0, expenseLimit: null };
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('barbershops')
+        .select('financial_goals')
+        .eq('id', barbershopId)
+        .maybeSingle();
+
+      if (!error && data && (data as any).financial_goals && typeof (data as any).financial_goals === 'object') {
+        const goalsMap = (data as any).financial_goals as Record<string, { monthlyGoal?: number; expenseLimit?: number | null }>;
+        const monthEntry = goalsMap[monthKey];
+        if (monthEntry && typeof monthEntry.monthlyGoal === 'number' && monthEntry.monthlyGoal > 0) {
+          const resolved = {
+            monthlyGoal: Number(monthEntry.monthlyGoal),
+            expenseLimit: typeof monthEntry.expenseLimit === 'number' && monthEntry.expenseLimit > 0 ? Number(monthEntry.expenseLimit) : null,
+            inherited: false
+          };
+          try {
+            localStorage.setItem(monthCacheKey, JSON.stringify(resolved));
+          } catch {}
+          return resolved;
+        }
+
+        // Inherit latest configured month or default entry from Supabase JSON
+        const defaultEntry = goalsMap['_default'] || (() => {
+          const sortedKeys = Object.keys(goalsMap)
+            .filter(k => /^\d{4}-\d{2}$/.test(k) && Number(goalsMap[k]?.monthlyGoal || 0) > 0)
+            .sort()
+            .reverse();
+          return sortedKeys.length > 0 ? goalsMap[sortedKeys[0]] : null;
+        })();
+
+        if (defaultEntry && typeof defaultEntry.monthlyGoal === 'number' && defaultEntry.monthlyGoal > 0) {
+          const resolved = {
+            monthlyGoal: Number(defaultEntry.monthlyGoal),
+            expenseLimit: typeof defaultEntry.expenseLimit === 'number' && defaultEntry.expenseLimit > 0 ? Number(defaultEntry.expenseLimit) : null,
+            inherited: true
+          };
+          try {
+            localStorage.setItem(latestCacheKey, JSON.stringify(resolved));
+          } catch {}
+          return resolved;
+        }
+      }
+    } catch {
+      // Column may not exist yet on remote DB; seamlessly rely on localStorage cache
+    }
+
+    return localFallback || { monthlyGoal: 0, expenseLimit: null };
+  },
+
+  async saveFinancialGoal(
+    barbershopId: string,
+    monthKey: string,
+    goal: { monthlyGoal: number; expenseLimit?: number | null }
+  ): Promise<void> {
+    const cleanGoal = {
+      monthlyGoal: Math.max(0, Number(goal.monthlyGoal || 0)),
+      expenseLimit: goal.expenseLimit && Number(goal.expenseLimit) > 0 ? Number(goal.expenseLimit) : null
+    };
+
+    const monthCacheKey = `tesourando_finance_goal_${barbershopId}_${monthKey}`;
+    const latestCacheKey = `tesourando_finance_goal_latest_${barbershopId}`;
+
+    try {
+      localStorage.setItem(monthCacheKey, JSON.stringify(cleanGoal));
+      if (cleanGoal.monthlyGoal > 0) {
+        localStorage.setItem(latestCacheKey, JSON.stringify(cleanGoal));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+
+    if (!barbershopId || isNetworkOffline) return;
+
+    try {
+      const { data: currentRow, error: readErr } = await supabase
+        .from('barbershops')
+        .select('financial_goals')
+        .eq('id', barbershopId)
+        .maybeSingle();
+
+      if (readErr) return;
+
+      const existingGoals =
+        currentRow && (currentRow as any).financial_goals && typeof (currentRow as any).financial_goals === 'object'
+          ? { ...(currentRow as any).financial_goals }
+          : {};
+
+      existingGoals[monthKey] = cleanGoal;
+      if (cleanGoal.monthlyGoal > 0) {
+        existingGoals['_default'] = cleanGoal;
+      }
+
+      await supabase
+        .from('barbershops')
+        .update({ financial_goals: existingGoals } as any)
+        .eq('id', barbershopId);
+    } catch {
+      // Gracefully keep localStorage cache if column hasn't been migrated yet
     }
   }
 };
