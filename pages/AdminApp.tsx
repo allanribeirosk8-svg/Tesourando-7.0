@@ -1022,7 +1022,7 @@ export const AdminApp: React.FC = () => {
   const [reschedulingApt, setReschedulingApt] = useState<Appointment | null>(null);
   const [targetCustomerPhone, setTargetCustomerPhone] = useState<string | null>(null);
   
-  const [prefilledSlot, setPrefilledSlot] = useState<{ date: string, time: string } | null>(null);
+  const [prefilledSlot, setPrefilledSlot] = useState<{ date: string; time: string; staffId?: string } | null>(null);
   const [isExceptionalMode, setIsExceptionalMode] = useState(false);
   const [prefilledCustomer, setPrefilledCustomer] = useState<Customer | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -1238,8 +1238,8 @@ export const AdminApp: React.FC = () => {
     setActiveTab('clientes');
   };
 
-  const openAddWithSlot = (date: string, time: string, isExceptional: boolean = false) => {
-    setPrefilledSlot({ date, time });
+  const openAddWithSlot = (date: string, time: string, isExceptional: boolean = false, staffId?: string) => {
+    setPrefilledSlot({ date, time, staffId });
     setIsExceptionalMode(isExceptional);
     setShowAddModal(true);
   };
@@ -1725,8 +1725,9 @@ export const AdminApp: React.FC = () => {
         <AddAppointmentModal 
           selectedDate={reschedulingApt ? reschedulingApt.date : (prefilledSlot?.date || getTodayString())} 
           selectedTime={reschedulingApt ? reschedulingApt.time : (prefilledSlot?.time || '')}
+          prefilledStaffId={reschedulingApt ? reschedulingApt.staffId : prefilledSlot?.staffId}
           prefilledCustomer={prefilledCustomer}
-          isExceptional={reschedulingApt ? Boolean(reschedulingApt.isExceptional) : isExceptionalMode}
+          isExceptional={reschedulingApt ? Boolean(reschedulingApt.isExceptional || reschedulingApt.observation?.includes('[EXCEPCIONAL]')) : isExceptionalMode}
           editingAppointment={reschedulingApt}
           onClose={() => { 
             setShowAddModal(false); 
@@ -1735,15 +1736,16 @@ export const AdminApp: React.FC = () => {
             setPrefilledCustomer(null);
             setIsExceptionalMode(false);
           }} 
-          onSuccess={(savedTime?: string, isEdit?: boolean) => {
+          onSuccess={(savedTime?: string, isEdit?: boolean, isEncaixe?: boolean) => {
             if (bookingToastTimerRef.current) {
               window.clearTimeout(bookingToastTimerRef.current);
             }
             const targetTime = savedTime || reschedulingApt?.time || prefilledSlot?.time || '';
+            const label = isEncaixe ? 'Encaixe' : 'Agendamento';
             if (isEdit) {
-              setBookingToast(targetTime ? `✓ Agendamento atualizado para ${targetTime}` : '✓ Agendamento atualizado com sucesso');
+              setBookingToast(targetTime ? `✓ ${label} atualizado para ${targetTime}` : `✓ ${label} atualizado com sucesso`);
             } else {
-              setBookingToast(targetTime ? `✓ Agendamento salvo para ${targetTime}` : '✓ Agendamento salvo com sucesso');
+              setBookingToast(targetTime ? `✓ ${label} salvo para ${targetTime}` : `✓ ${label} salvo com sucesso`);
             }
             bookingToastTimerRef.current = window.setTimeout(() => {
               setBookingToast(null);
@@ -2041,7 +2043,7 @@ const AgendaView: React.FC<{
     showWeeklyModal: boolean; 
     setShowWeeklyModal: (show: boolean) => void; 
     onReschedule: (apt: Appointment) => void;
-    onAddInSlot: (date: string, time: string, isExceptional?: boolean) => void;
+    onAddInSlot: (date: string, time: string, isExceptional?: boolean, staffId?: string) => void;
     handleCameraClick: (phone: string) => void;
     onSuccess?: (msg: string) => void;
     onNavigateToCaixa?: () => void;
@@ -2460,19 +2462,29 @@ const AgendaView: React.FC<{
     });
   }, [appointments, selectedDate, isAppointmentForContext]);
 
+  const parseTimeToMinutes = useCallback((timeStr: string) => {
+    const [h, m] = normalizeTime(timeStr).split(':').map(Number);
+    return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  }, []);
+
+  const isEncaixeApt = useCallback((apt?: Appointment | null) => {
+    return Boolean(apt && (apt.isExceptional || apt.observation?.includes('[EXCEPCIONAL]')));
+  }, []);
+
+  const baseDaySlots = useMemo(() => {
+    if (!dayConfig?.isOpen) return [];
+    return generateTimeSlots(dayConfig.start, dayConfig.end).map(s => normalizeTime(s));
+  }, [dayConfig]);
+
+  const pendingDayAppointments = useMemo(() => {
+    return currentDayAppointments.filter(a => a.status !== 'completed' && a.status !== 'no-show');
+  }, [currentDayAppointments]);
+
   const generatedSlots = useMemo(() => {
-    if (!dayConfig) return [];
-    
-    // 1. Base slots from weekly schedule - only if open
-    const baseSlots = dayConfig.isOpen ? generateTimeSlots(dayConfig.start, dayConfig.end) : [];
-    
-    // 2. Map appointment times for the current day
-    const appointmentTimes = currentDayAppointments.map(a => a.time);
-    
-    // 3. Merge, remove duplicates, and sort
-    const allSlots = Array.from(new Set([...baseSlots, ...appointmentTimes]));
+    const pendingTimes = pendingDayAppointments.map(a => normalizeTime(a.time));
+    const allSlots = Array.from(new Set([...baseDaySlots, ...pendingTimes]));
     return allSlots.sort((a, b) => a.localeCompare(b));
-  }, [dayConfig, appointments, selectedDate, currentDayAppointments]);
+  }, [baseDaySlots, pendingDayAppointments]);
 
   const isPast = (time: string) => {
     const today = getTodayString();
@@ -2485,25 +2497,45 @@ const AgendaView: React.FC<{
     return slotDate < now;
   };
 
-  const activeSlots = useMemo(() => {
-    const items = generatedSlots.map(slot => {
-        const apt = currentDayAppointments.find(a => {
-          const occupied = getOccupiedSlots(a.time, a.duration || 30);
-          return occupied.includes(slot);
-        });
-        
-        const isStartSlot = apt?.time === slot;
-        return { slot, apt, isStartSlot };
-    });
+  type AgendaTimelineItem =
+    | { kind: 'appointments'; slot: string; appointments: Appointment[] }
+    | { kind: 'slot'; slot: string };
 
-    return items.filter(({ slot, apt, isStartSlot }) => {
-        const isCompleted = apt?.status === 'completed' || apt?.status === 'no-show';
-        if (isCompleted) return false;
-        
-        if (isPast(slot)) return !!apt && isStartSlot;
-        return true;
-    });
-  }, [generatedSlots, currentDayAppointments, selectedDate]);
+  const activeSlots = useMemo<AgendaTimelineItem[]>(() => {
+    const baseSet = new Set(baseDaySlots);
+    const rows: AgendaTimelineItem[] = [];
+
+    for (const slot of generatedSlots) {
+      const startingPending = pendingDayAppointments
+        .filter(a => normalizeTime(a.time) === slot)
+        .sort((a, b) => {
+          const encDiff = (isEncaixeApt(a) ? 1 : 0) - (isEncaixeApt(b) ? 1 : 0);
+          if (encDiff !== 0) return encDiff;
+          return (a.createdAt || 0) - (b.createdAt || 0);
+        });
+
+      if (startingPending.length > 0) {
+        rows.push({ kind: 'appointments', slot, appointments: startingPending });
+        continue;
+      }
+
+      if (!baseSet.has(slot)) continue;
+
+      const slotMin = parseTimeToMinutes(slot);
+      const isCoveredByAnyApt = currentDayAppointments.some(a => {
+        const startMin = parseTimeToMinutes(a.time);
+        const endMin = startMin + (a.duration || 30);
+        return slotMin >= startMin && slotMin < endMin;
+      });
+
+      if (isCoveredByAnyApt) continue;
+      if (isPast(slot)) continue;
+
+      rows.push({ kind: 'slot', slot });
+    }
+
+    return rows;
+  }, [generatedSlots, baseDaySlots, pendingDayAppointments, currentDayAppointments, selectedDate, parseTimeToMinutes, isEncaixeApt]);
 
   const completedAppointments = useMemo(() => {
     return currentDayAppointments
@@ -3308,96 +3340,92 @@ const AgendaView: React.FC<{
                     </p>
                   </div>
                 )}
-                {activeFilter !== 'concluidos' && activeSlots.map(({ slot, apt, isStartSlot }) => {
+                {activeFilter !== 'concluidos' && activeSlots.map((item) => {
+                    const slot = item.slot;
                     const isManualBlocked = dateBlockedSlots.some(s => normalizeTime(s) === slot);
                     const isManualUnblocked = (unblockedSlots[selectedDate] || []).some(s => normalizeTime(s) === slot);
-                    const isWeeklyBreak = dayConfig.breaks.some(b => normalizeTime(b) === slot);
+                    const isWeeklyBreak = (dayConfig?.breaks || []).some(b => normalizeTime(b) === slot);
                     const isBlocked = (isWeeklyBreak && !isManualUnblocked) || isManualBlocked;
-                    
-                    if (activeFilter === 'agendados' && !apt) return null;
-                    if (activeFilter === 'livres' && (apt || isBlocked)) return null;
-                    
-                    // Skip visual continuation blocks for multi-slot appointments (duration is absorbed in the main card)
-                    if (apt && !isStartSlot) {
-                        return null;
-                    }
 
-                    const isActuallyCompleted = apt?.status === 'completed';
-                    const isNoShow = apt?.status === 'no-show';
-                    const isFinishing = finishingId === apt?.id;
-                    const isCompleted = isActuallyCompleted || isFinishing || isNoShow;
-                    const past = isPast(slot);
-                    
-                    const isQuickActionOpen = activeSlotMenu === slot;
-                    const isCancelOpen = apt && activeCancelMenu === apt.id;
-                    const isNoShowOpen = apt && activeNoShowMenu === apt.id;
-                    const isFinishOpen = apt && activeFinishMenu === apt.id;
-                    const isRevertOpen = apt && activeRevertMenu === apt.id;
-                    const isUnlockOpen = activeUnlockMenu === slot;
+                    if (item.kind === 'slot') {
+                        if (activeFilter === 'agendados') return null;
+                        if (activeFilter === 'livres' && isBlocked) return null;
 
-                    if (isBlocked && !apt) {
-                         return (
-                            <div key={slot} className="relative">
-                                <div 
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (isManualBlocked) {
-                                            const next = isUnlockOpen ? null : slot;
-                                            closeAllMenus();
-                                            setActiveUnlockMenu(next);
-                                        } else {
-                                            setWeeklyUnlockSlot(slot);
-                                        }
-                                    }}
-                                    className="bg-red-50/20 border border-red-100/50 p-3 rounded-2xl flex items-center justify-between opacity-70 cursor-pointer min-h-[44px]"
-                                >
-                                    <div className="text-lg font-black text-title w-14">{slot}</div>
-                                    <div className="flex flex-col items-end flex-1 pr-4">
-                                        <div className="flex items-center gap-1.5 text-red-400">
-                                            {!isManualBlocked && isWeeklyBreak && <Repeat size={12} className="animate-pulse" />}
-                                            <span className="text-[9px] font-black uppercase tracking-widest">
-                                                {!isManualBlocked && isWeeklyBreak ? 'BLOQUEADO PELO PADRÃO SEMANAL' : 'BLOQUEADO'}
-                                            </span>
+                        const past = isPast(slot);
+                        const isQuickActionOpen = activeSlotMenu === slot;
+                        const isUnlockOpen = activeUnlockMenu === slot;
+
+                        if (isBlocked) {
+                             return (
+                                <div key={slot} className="relative">
+                                    <div 
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            if (isManualBlocked) {
+                                                const next = isUnlockOpen ? null : slot;
+                                                closeAllMenus();
+                                                setActiveUnlockMenu(next);
+                                            } else {
+                                                setWeeklyUnlockSlot(slot);
+                                            }
+                                        }}
+                                        className="bg-red-50/20 border border-red-100/50 p-3 rounded-2xl flex items-center justify-between opacity-70 cursor-pointer min-h-[44px]"
+                                    >
+                                        <div className="text-lg font-black text-title w-14">{slot}</div>
+                                        <div className="flex flex-col items-end flex-1 pr-4">
+                                            <div className="flex items-center gap-1.5 text-red-400">
+                                                {!isManualBlocked && isWeeklyBreak && <Repeat size={12} className="animate-pulse" />}
+                                                <span className="text-[9px] font-black uppercase tracking-widest">
+                                                    {!isManualBlocked && isWeeklyBreak ? 'BLOQUEADO PELO PADRÃO SEMANAL' : 'BLOQUEADO'}
+                                                </span>
+                                            </div>
+                                            {!isManualBlocked && isWeeklyBreak && (
+                                                <span className="text-[8px] text-title font-bold uppercase tracking-tighter">Regra Recorrente</span>
+                                            )}
                                         </div>
-                                        {!isManualBlocked && isWeeklyBreak && (
-                                            <span className="text-[8px] text-title font-bold uppercase tracking-tighter">Regra Recorrente</span>
-                                        )}
+                                        <div className="w-10 h-10 flex items-center justify-center text-red-200">
+                                            <Lock size={20} />
+                                        </div>
                                     </div>
-                                    <div className="w-10 h-10 flex items-center justify-center text-red-200">
-                                        <Lock size={20} />
+                                    <div 
+                                        aria-hidden={!isUnlockOpen}
+                                        onClick={(e) => e.stopPropagation()}
+                                        style={{ backgroundColor: '#2D2856' }}
+                                        className={`menu-container absolute inset-0 bg-surface rounded-2xl flex items-center justify-between gap-2 px-3 shadow-lg transition-opacity duration-150 ease-out ${
+                                            isUnlockOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
+                                        }`}
+                                    >
+                                        <p className="text-white text-[9px] font-black uppercase tracking-wider truncate">Horário bloqueado</p>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                            <button 
+                                                type="button"
+                                                onClick={(e) => { e.stopPropagation(); setActiveUnlockMenu(null); onAddInSlot(selectedDate, slot, true); }}
+                                                className="h-8 px-2.5 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer flex items-center gap-1"
+                                            >
+                                                <Zap size={11} className="fill-white" />
+                                                <span>Encaixe</span>
+                                            </button>
+                                            <button 
+                                                type="button"
+                                                onClick={(e) => { e.stopPropagation(); toggleSlotAvailability(selectedDate, slot); setActiveUnlockMenu(null); onSuccess?.('Horário liberado para hoje!'); }}
+                                                className="h-8 px-2.5 bg-green-500 hover:bg-green-600 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer"
+                                            >
+                                                Liberar
+                                            </button>
+                                            <button 
+                                                type="button"
+                                                onClick={(e) => { e.stopPropagation(); setActiveUnlockMenu(null); }}
+                                                className="w-8 h-8 bg-primary hover:bg-primary/80 text-white rounded-xl flex items-center justify-center transition-colors cursor-pointer"
+                                                aria-label="Fechar"
+                                            >
+                                                <X size={15} />
+                                            </button>
+                                        </div>
                                     </div>
                                 </div>
-                                <div 
-                                    aria-hidden={!isUnlockOpen}
-                                    onClick={(e) => e.stopPropagation()}
-                                    style={{ backgroundColor: '#2D2856' }}
-                                    className={`menu-container absolute inset-0 bg-surface rounded-2xl flex items-center justify-center gap-3 px-3 shadow-lg transition-opacity duration-150 ease-out ${
-                                        isUnlockOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
-                                    }`}
-                                >
-                                    <p className="text-white text-[9px] font-black uppercase tracking-widest flex-1">Deseja desbloquear?</p>
-                                    <div className="flex gap-2">
-                                        <button 
-                                            type="button"
-                                            onClick={(e) => { e.stopPropagation(); toggleSlotAvailability(selectedDate, slot); setActiveUnlockMenu(null); onSuccess?.('Horário liberado para hoje!'); }}
-                                            className="h-8 px-4 bg-green-500 hover:bg-green-600 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg transition-colors cursor-pointer"
-                                        >
-                                            Sim
-                                        </button>
-                                        <button 
-                                            type="button"
-                                            onClick={(e) => { e.stopPropagation(); setActiveUnlockMenu(null); }}
-                                            className="h-8 px-4 bg-primary hover:bg-primary/80 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-colors cursor-pointer"
-                                        >
-                                            Não
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                         );
-                    }
+                             );
+                        }
 
-                    if (!apt) {
                         return (
                             <div key={slot} className={`relative mb-2 h-[56px] rounded-xl overflow-hidden shadow-[0_2px_6px_rgba(30,27,75,0.06)] flex flex-row items-stretch ${past ? 'opacity-40 grayscale pointer-events-none' : 'cursor-pointer group'}`}>
                                 <div 
@@ -3453,245 +3481,322 @@ const AgendaView: React.FC<{
                         );
                     }
 
-                    const aptDuration = apt.duration || 30;
-                    const aptEndTime = calculateEndTime(apt.time, aptDuration);
-                    const cleanPhoneDigits = (apt.phone || '').replace(/\D/g, '');
-                    const hasValidWhatsapp = cleanPhoneDigits.length >= 10;
-                    const whatsappHref = hasValidWhatsapp
-                      ? `https://api.whatsapp.com/send?phone=${cleanPhoneDigits.startsWith('55') && cleanPhoneDigits.length >= 12 ? cleanPhoneDigits : `55${cleanPhoneDigits}`}`
-                      : '';
-                    const cleanObs = apt.observation ? apt.observation.replace('[EXCEPCIONAL]', '').trim() : '';
+                    if (activeFilter === 'livres') return null;
+
+                    const isStackedSlot = item.appointments.length > 1;
 
                     return (
-                        <div 
-                            key={apt.id} 
-                            onClick={() => {
-                                closeAllMenus();
-                                setActiveMoreMenuAptId(apt.id);
-                                setMoreMenuConfirmAction(null);
-                            }}
-                            style={{ backgroundColor: '#2D2856' }}
-                            className={`relative rounded-2xl shadow-[0_4px_14px_rgba(0,0,0,0.38)] min-h-[72px] overflow-hidden flex items-center justify-between px-3.5 py-3 gap-2.5 bg-surface cursor-pointer transition-all active:scale-[0.99] border border-white/5
-                                ${isActuallyCompleted ? 'border-l-4 border-l-emerald-500 opacity-80' : isNoShow ? 'border-l-4 border-l-amber-400 opacity-70' : 'border-l-4 border-l-[#F59E0B]'}`}
-                        >
-                            {/* Esquerda: Horário + Duração + Cliente + Serviço/Preço */}
-                            <div className="flex-1 min-w-0 flex flex-col gap-1">
-                                {/* Linha 1: Horário inicial em destaque + janela de término/duração sutil */}
-                                <div className="flex items-center gap-2 flex-wrap">
-                                    <span className={`text-base font-black tracking-tight leading-none ${isActuallyCompleted ? 'text-emerald-300' : isNoShow ? 'text-amber-300' : 'text-white'}`}>
-                                        {apt.time}
-                                    </span>
-                                    <span className="text-[11px] font-semibold text-slate-300 bg-white/10 border border-white/10 px-2 py-0.5 rounded-md whitespace-nowrap leading-none">
-                                        até {aptEndTime} • {aptDuration} min
-                                    </span>
-                                    {isNoShow && (
-                                        <span className="bg-amber-500/20 text-amber-300 text-[9px] font-black px-1.5 py-0.5 rounded-md uppercase tracking-wider shrink-0">
-                                            FALTA
-                                        </span>
-                                    )}
-                                    {apt.observation?.includes('[EXCEPCIONAL]') && (
-                                        <span className="inline-flex items-center gap-0.5 bg-amber-400/20 text-amber-300 border border-amber-400/30 text-[9px] font-black px-1.5 py-0.5 rounded-md shrink-0">
-                                            <Zap size={9} className="fill-amber-300" />
-                                            EXCEPCIONAL
-                                        </span>
-                                    )}
-                                </div>
+                        <div key={`slot-group-${slot}`} className={isStackedSlot ? 'flex flex-col gap-2' : 'contents'}>
+                            {item.appointments.map((apt) => {
+                                const isActuallyCompleted = apt.status === 'completed';
+                                const isNoShow = apt.status === 'no-show';
+                                const isFinishing = finishingId === apt.id;
+                                const isEncaixeOpen = isEncaixeApt(apt) && !isActuallyCompleted && !isNoShow;
 
-                                {/* Linha 2: Nome do Cliente */}
-                                <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
-                                    <span className={`text-[15px] font-bold truncate tracking-tight leading-snug ${isActuallyCompleted ? 'text-emerald-200/80' : isNoShow ? 'text-amber-200/80' : 'text-white'}`}>
-                                        {capitalizeName(apt.clientName)}
-                                    </span>
-                                </div>
+                                const isFinishOpen = activeFinishMenu === apt.id;
+                                const isRevertOpen = activeRevertMenu === apt.id;
 
-                                {/* Linha 3: Serviço + Preço em Alto Contraste (WCAG AA) */}
-                                <div className="flex items-center gap-1.5 flex-wrap text-xs leading-snug">
-                                    {isActuallyCompleted ? (
-                                        <span className="font-bold text-emerald-400">Atendimento Finalizado ✨</span>
-                                    ) : isNoShow ? (
-                                        <span className="font-bold text-amber-400">Falta Registrada</span>
-                                    ) : (
-                                        <>
-                                            <span className="font-semibold text-slate-200 truncate max-w-[165px]">
-                                                {apt.service}
-                                            </span>
-                                            <span className="text-white/30">•</span>
-                                            <span className="text-emerald-400 font-bold whitespace-nowrap">
-                                                {formatCurrency(apt.price || 0)}
-                                            </span>
-                                        </>
-                                    )}
-                                </div>
+                                const aptDuration = apt.duration || 30;
+                                const aptEndTime = calculateEndTime(apt.time, aptDuration);
+                                const aptStartMin = parseTimeToMinutes(apt.time);
+                                const aptEndMin = aptStartMin + aptDuration;
 
-                                {cleanObs && (
-                                    <p className={`text-[11px] italic truncate mt-0.5 ${isActuallyCompleted ? 'text-emerald-300/40 line-through' : isNoShow ? 'text-amber-300/40 line-through' : 'text-slate-300/85'}`}>
-                                        Obs: {cleanObs}
-                                    </p>
-                                )}
-                            </div>
+                                // Detecta se este encaixe sobrepõe outro atendimento ativo do mesmo profissional
+                                const overlappedApt = isEncaixeOpen
+                                    ? pendingDayAppointments.find((other) => {
+                                        if (other.id === apt.id) return false;
+                                        if (apt.staffId && other.staffId && other.staffId !== apt.staffId) return false;
+                                        const oStart = parseTimeToMinutes(other.time);
+                                        const oEnd = oStart + (other.duration || 30);
+                                        return aptStartMin < oEnd && aptEndMin > oStart;
+                                      })
+                                    : undefined;
 
-                            {/* Direita: Apenas 3 controles ergonômicos amplos (40x40px / w-10 h-10) */}
-                            <div className="flex items-center gap-1.5 shrink-0">
-                                {/* 1. Botão WhatsApp (se tiver telefone válido) */}
-                                {hasValidWhatsapp && (
-                                    <button
-                                        type="button"
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            window.open(whatsappHref, '_blank', 'noopener,noreferrer');
+                                const cleanPhoneDigits = (apt.phone || '').replace(/\D/g, '');
+                                const hasValidWhatsapp = cleanPhoneDigits.length >= 10;
+                                const whatsappHref = hasValidWhatsapp
+                                  ? `https://api.whatsapp.com/send?phone=${cleanPhoneDigits.startsWith('55') && cleanPhoneDigits.length >= 12 ? cleanPhoneDigits : `55${cleanPhoneDigits}`}`
+                                  : '';
+                                const cleanObs = apt.observation ? apt.observation.replace(/^\[EXCEPCIONAL\]\s*/i, '').trim() : '';
+
+                                return (
+                                    <div 
+                                        key={apt.id} 
+                                        onClick={() => {
+                                            closeAllMenus();
+                                            setActiveMoreMenuAptId(apt.id);
+                                            setMoreMenuConfirmAction(null);
                                         }}
-                                        className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 hover:bg-emerald-500/25 active:scale-95 flex items-center justify-center transition-all shrink-0"
-                                        title="Conversar no WhatsApp"
-                                        aria-label="Conversar no WhatsApp"
-                                    >
-                                        <span className="flex items-center justify-center">
-                                            <FaWhatsapp size={18} />
-                                        </span>
-                                    </button>
-                                )}
-
-                                {/* 2. Botão Principal Concluir (✓) */}
-                                <button
-                                    type="button"
-                                    disabled={isFinishing}
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (isActuallyCompleted || isNoShow) {
-                                            const next = isRevertOpen ? null : apt.id;
-                                            closeAllMenus();
-                                            setActiveRevertMenu(next);
-                                        } else {
-                                            const next = isFinishOpen ? null : apt.id;
-                                            closeAllMenus();
-                                            setActiveFinishMenu(next);
+                                        style={
+                                            isEncaixeOpen
+                                                ? { background: 'linear-gradient(135deg, #3C2415 0%, #2B1A16 100%)' }
+                                                : { backgroundColor: '#2D2856' }
                                         }
-                                    }}
-                                    className={`menu-trigger w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 active:scale-95 ${
-                                        isActuallyCompleted
-                                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 hover:bg-emerald-500/30'
-                                            : isNoShow
-                                            ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30 hover:bg-amber-500/30'
-                                            : 'bg-[#F59E0B] hover:bg-amber-400 text-slate-950 font-black shadow-md shadow-amber-500/25'
-                                    }`}
-                                    title={(isActuallyCompleted || isNoShow) ? 'Retornar atendimento' : 'Concluir atendimento'}
-                                    aria-label={(isActuallyCompleted || isNoShow) ? 'Retornar atendimento' : 'Concluir atendimento'}
-                                >
-                                    {(isActuallyCompleted || isNoShow) ? <RotateCcw size={18} /> : <Check size={20} strokeWidth={3} />}
-                                </button>
+                                        className={`relative rounded-2xl min-h-[72px] overflow-hidden flex items-center justify-between px-3.5 py-3 gap-2.5 cursor-pointer transition-all active:scale-[0.99] ${
+                                            isEncaixeOpen
+                                                ? 'border border-amber-500/50 shadow-[0_4px_16px_rgba(120,53,15,0.34)]'
+                                                : `bg-surface shadow-[0_4px_14px_rgba(0,0,0,0.38)] border border-white/5 ${
+                                                    isActuallyCompleted
+                                                        ? 'border-l-4 border-l-emerald-500 opacity-80'
+                                                        : isNoShow
+                                                        ? 'border-l-4 border-l-amber-400 opacity-70'
+                                                        : 'border-l-4 border-l-[#F59E0B]'
+                                                  }`
+                                        }`}
+                                    >
+                                        {/* Esquerda: Horário + Duração + Cliente + Serviço/Preço */}
+                                        <div className="flex-1 min-w-0 flex flex-col gap-1">
+                                            {/* Linha 1: Horário inicial em destaque + janela de término/duração + Selo Encaixe */}
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                <span className={`text-base font-black tracking-tight leading-none tabular-nums ${
+                                                    isActuallyCompleted
+                                                        ? 'text-emerald-300'
+                                                        : isNoShow
+                                                        ? 'text-amber-300'
+                                                        : isEncaixeOpen
+                                                        ? 'text-amber-100'
+                                                        : 'text-white'
+                                                }`}>
+                                                    {apt.time}
+                                                </span>
+                                                <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md whitespace-nowrap leading-none tabular-nums ${
+                                                    isEncaixeOpen
+                                                        ? 'text-amber-100/90 bg-amber-950/60 border border-amber-500/30'
+                                                        : 'text-slate-300 bg-white/10 border border-white/10'
+                                                }`}>
+                                                    até {aptEndTime} • {aptDuration} min
+                                                </span>
+                                                {isNoShow && (
+                                                    <span className="bg-amber-500/20 text-amber-300 text-[9px] font-black px-1.5 py-0.5 rounded-md uppercase tracking-wider shrink-0">
+                                                        FALTA
+                                                    </span>
+                                                )}
+                                                {isEncaixeOpen && (
+                                                    <span className="inline-flex items-center gap-0.5 bg-amber-500/25 text-amber-200 border border-amber-400/45 text-[9px] font-black px-1.5 py-0.5 rounded-md uppercase tracking-wider shrink-0">
+                                                        <Zap size={9} className="fill-amber-300 text-amber-300" />
+                                                        Encaixe
+                                                    </span>
+                                                )}
+                                            </div>
 
-                                {/* 3. Botão Mais Opções (⋮) */}
-                                <button
-                                    type="button"
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        closeAllMenus();
-                                        setActiveMoreMenuAptId(apt.id);
-                                        setMoreMenuConfirmAction(null);
-                                    }}
-                                    className="w-10 h-10 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-slate-200 active:scale-95 flex items-center justify-center transition-all shrink-0"
-                                    title="Mais opções"
-                                    aria-label="Mais opções"
-                                >
-                                    <MoreVertical size={18} />
-                                </button>
-                            </div>
+                                            {/* Linha 2: Nome do Cliente (+ indicador discreto de sobreposição quando aplicável) */}
+                                            <div className="flex items-center gap-1.5 min-w-0 mt-0.5">
+                                                <span className={`text-[15px] font-bold truncate tracking-tight leading-snug ${isActuallyCompleted ? 'text-emerald-200/80' : isNoShow ? 'text-amber-200/80' : 'text-white'}`}>
+                                                    {capitalizeName(apt.clientName)}
+                                                </span>
+                                            </div>
 
-                            {/* Confirmação Inline de Conclusão (SIM / NÃO) */}
-                            <div 
-                                aria-hidden={!isFinishOpen}
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ backgroundColor: '#1E1B4B' }}
-                                className={`menu-container absolute inset-0 rounded-2xl flex items-center justify-between gap-2 px-3.5 shadow-lg transition-opacity duration-150 ease-out border border-emerald-400/30 ${
-                                    isFinishOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
-                                }`}
-                            >
-                                <div className="min-w-0 flex-1">
-                                    <p className="text-white text-xs font-extrabold truncate">
-                                        Finalizar <span className="text-emerald-400">{formatCurrency(apt.price || 0)}</span>?
-                                    </p>
-                                    <p className="text-[10px] text-slate-300 truncate">
-                                        {capitalizeName(apt.clientName)}
-                                    </p>
-                                </div>
-                                <div className="flex items-center gap-2 shrink-0">
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => { 
-                                            e.stopPropagation();
-                                            setActiveFinishMenu(null); 
-                                            handleFinish(apt.id); 
-                                        }}
-                                        className="h-10 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer"
-                                    >
-                                        Sim
-                                    </button>
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            setActiveFinishMenu(null);
-                                        }}
-                                        className="h-10 px-3.5 bg-white/10 hover:bg-white/15 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
-                                    >
-                                        Não
-                                    </button>
-                                </div>
-                            </div>
+                                            {/* Linha 3: Serviço + Preço em Alto Contraste (WCAG AA) */}
+                                            <div className="flex items-center gap-1.5 flex-wrap text-xs leading-snug">
+                                                {isActuallyCompleted ? (
+                                                    <span className="font-bold text-emerald-400">Atendimento Finalizado ✨</span>
+                                                ) : isNoShow ? (
+                                                    <span className="font-bold text-amber-400">Falta Registrada</span>
+                                                ) : (
+                                                    <>
+                                                        <span className={`font-semibold truncate max-w-[165px] ${isEncaixeOpen ? 'text-amber-100/90' : 'text-slate-200'}`}>
+                                                            {apt.service}
+                                                        </span>
+                                                        <span className="text-white/30">•</span>
+                                                        <span className="text-emerald-400 font-bold whitespace-nowrap tabular-nums">
+                                                            {formatCurrency(apt.price || 0)}
+                                                        </span>
+                                                        {overlappedApt && (
+                                                            <>
+                                                                <span className="text-amber-400/40">·</span>
+                                                                <span className="text-[10px] font-bold text-amber-300/95 whitespace-nowrap">
+                                                                    Sobrepõe {overlappedApt.time}
+                                                                </span>
+                                                            </>
+                                                        )}
+                                                    </>
+                                                )}
+                                            </div>
 
-                            {/* Confirmação Inline de Retorno */}
-                            <div 
-                                aria-hidden={!isRevertOpen}
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ backgroundColor: '#1E1B4B' }}
-                                className={`menu-container absolute inset-0 rounded-2xl flex items-center justify-between gap-2 px-3.5 shadow-lg transition-opacity duration-150 ease-out border border-amber-400/30 ${
-                                    isRevertOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
-                                }`}
-                            >
-                                <p className="text-white text-xs font-extrabold flex-1">Retornar atendimento?</p>
-                                <div className="flex items-center gap-2 shrink-0">
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => { 
-                                            e.stopPropagation();
-                                            setActiveRevertMenu(null); 
-                                            revertAppointment(apt.id); 
-                                            onSuccess?.('✓ Atendimento retornado para a agenda');
-                                        }}
-                                        className="h-10 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer"
-                                    >
-                                        Sim
-                                    </button>
-                                    <button 
-                                        type="button"
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            setActiveRevertMenu(null);
-                                        }}
-                                        className="h-10 px-3.5 bg-white/10 hover:bg-white/15 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
-                                    >
-                                        Não
-                                    </button>
-                                </div>
-                            </div>
+                                            {cleanObs && (
+                                                <p className={`text-[11px] italic truncate mt-0.5 ${isActuallyCompleted ? 'text-emerald-300/40 line-through' : isNoShow ? 'text-amber-300/40 line-through' : isEncaixeOpen ? 'text-amber-200/80' : 'text-slate-300/85'}`}>
+                                                    Obs: {cleanObs}
+                                                </p>
+                                            )}
+                                        </div>
+
+                                        {/* Direita: Apenas 3 controles ergonômicos amplos (40x40px / w-10 h-10) */}
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                            {/* 1. Botão WhatsApp (se tiver telefone válido) */}
+                                            {hasValidWhatsapp && (
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        window.open(whatsappHref, '_blank', 'noopener,noreferrer');
+                                                    }}
+                                                    className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 hover:bg-emerald-500/25 active:scale-95 flex items-center justify-center transition-all shrink-0"
+                                                    title="Conversar no WhatsApp"
+                                                    aria-label="Conversar no WhatsApp"
+                                                >
+                                                    <span className="flex items-center justify-center">
+                                                        <FaWhatsapp size={18} />
+                                                    </span>
+                                                </button>
+                                            )}
+
+                                            {/* 2. Botão Principal Concluir (✓) */}
+                                            <button
+                                                type="button"
+                                                disabled={isFinishing}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    if (isActuallyCompleted || isNoShow) {
+                                                        const next = isRevertOpen ? null : apt.id;
+                                                        closeAllMenus();
+                                                        setActiveRevertMenu(next);
+                                                    } else {
+                                                        const next = isFinishOpen ? null : apt.id;
+                                                        closeAllMenus();
+                                                        setActiveFinishMenu(next);
+                                                    }
+                                                }}
+                                                className={`menu-trigger w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 active:scale-95 ${
+                                                    isActuallyCompleted
+                                                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 hover:bg-emerald-500/30'
+                                                        : isNoShow
+                                                        ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30 hover:bg-amber-500/30'
+                                                        : isEncaixeOpen
+                                                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-black shadow-md shadow-amber-900/40'
+                                                        : 'bg-[#F59E0B] hover:bg-amber-400 text-slate-950 font-black shadow-md shadow-amber-500/25'
+                                                }`}
+                                                title={(isActuallyCompleted || isNoShow) ? 'Retornar atendimento' : 'Concluir atendimento'}
+                                                aria-label={(isActuallyCompleted || isNoShow) ? 'Retornar atendimento' : 'Concluir atendimento'}
+                                            >
+                                                {(isActuallyCompleted || isNoShow) ? <RotateCcw size={18} /> : <Check size={20} strokeWidth={3} />}
+                                            </button>
+
+                                            {/* 3. Botão Mais Opções (⋮) */}
+                                            <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    closeAllMenus();
+                                                    setActiveMoreMenuAptId(apt.id);
+                                                    setMoreMenuConfirmAction(null);
+                                                }}
+                                                className={`w-10 h-10 rounded-xl active:scale-95 flex items-center justify-center transition-all shrink-0 ${
+                                                    isEncaixeOpen
+                                                        ? 'bg-amber-950/60 hover:bg-amber-900/60 border border-amber-400/25 text-amber-100'
+                                                        : 'bg-white/5 hover:bg-white/15 border border-white/10 text-slate-200'
+                                                }`}
+                                                title="Mais opções"
+                                                aria-label="Mais opções"
+                                            >
+                                                <MoreVertical size={18} />
+                                            </button>
+                                        </div>
+
+                                        {/* Confirmação Inline de Conclusão (SIM / NÃO) */}
+                                        <div 
+                                            aria-hidden={!isFinishOpen}
+                                            onClick={(e) => e.stopPropagation()}
+                                            style={{ backgroundColor: '#1E1B4B' }}
+                                            className={`menu-container absolute inset-0 rounded-2xl flex items-center justify-between gap-2 px-3.5 shadow-lg transition-opacity duration-150 ease-out border border-emerald-400/30 ${
+                                                isFinishOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
+                                            }`}
+                                        >
+                                            <div className="min-w-0 flex-1">
+                                                <p className="text-white text-xs font-extrabold truncate">
+                                                    Finalizar <span className="text-emerald-400">{formatCurrency(apt.price || 0)}</span>?
+                                                </p>
+                                                <p className="text-[10px] text-slate-300 truncate">
+                                                    {capitalizeName(apt.clientName)}
+                                                </p>
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <button 
+                                                    type="button"
+                                                    onClick={(e) => { 
+                                                        e.stopPropagation();
+                                                        setActiveFinishMenu(null); 
+                                                        handleFinish(apt.id); 
+                                                    }}
+                                                    className="h-10 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer"
+                                                >
+                                                    Sim
+                                                </button>
+                                                <button 
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        setActiveFinishMenu(null);
+                                                    }}
+                                                    className="h-10 px-3.5 bg-white/10 hover:bg-white/15 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                                                >
+                                                    Não
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        {/* Confirmação Inline de Retorno */}
+                                        <div 
+                                            aria-hidden={!isRevertOpen}
+                                            onClick={(e) => e.stopPropagation()}
+                                            style={{ backgroundColor: '#1E1B4B' }}
+                                            className={`menu-container absolute inset-0 rounded-2xl flex items-center justify-between gap-2 px-3.5 shadow-lg transition-opacity duration-150 ease-out border border-amber-400/30 ${
+                                                isRevertOpen ? 'opacity-100 pointer-events-auto z-20' : 'opacity-0 pointer-events-none -z-10'
+                                            }`}
+                                        >
+                                            <p className="text-white text-xs font-extrabold flex-1">Retornar atendimento?</p>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <button 
+                                                    type="button"
+                                                    onClick={(e) => { 
+                                                        e.stopPropagation();
+                                                        setActiveRevertMenu(null); 
+                                                        revertAppointment(apt.id); 
+                                                        onSuccess?.('✓ Atendimento retornado para a agenda');
+                                                    }}
+                                                    className="h-10 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider shadow-lg transition-colors cursor-pointer"
+                                                >
+                                                    Sim
+                                                </button>
+                                                <button 
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        setActiveRevertMenu(null);
+                                                    }}
+                                                    className="h-10 px-3.5 bg-white/10 hover:bg-white/15 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                                                >
+                                                    Não
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                );
+                            })}
                         </div>
                     );
                 })}
             </motion.div>
         )}
 
-        {/* Exceptional Slot - Compact Style */}
+        {/* Atalho Unificado de Encaixe / Fora do Expediente */}
         {activeFilter !== 'concluidos' && (
           <div className="my-3">
-              <div 
+              <button
+                  type="button"
                   onClick={() => onAddInSlot(selectedDate, '', true)}
-                  className="border-[1.5px] border-dashed border-[#F5A623] rounded-xl bg-[#F5A623]/[0.08] py-[14px] px-4 flex flex-row items-center cursor-pointer hover:opacity-80 transition-opacity"
+                  className="w-full min-h-[50px] border-[1.5px] border-dashed border-[#D97706] rounded-xl bg-[#D97706]/[0.09] py-3 px-4 flex flex-row items-center text-left cursor-pointer hover:bg-[#D97706]/[0.14] active:scale-[0.99] transition-all"
               >
-                  <Zap size={18} className="text-[#F5A623] fill-[#F5A623] mr-2.5 shrink-0" />
-                  <div className="text-[13px] font-semibold text-[#B7620A] tracking-[0.5px]">
-                      Agendar Fora do Expediente
+                  <Zap size={18} className="text-[#D97706] fill-[#D97706] mr-2.5 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-bold text-[#9A4A06] leading-tight">
+                        Fazer Encaixe / Fora do Expediente
+                    </div>
+                    <div className="text-[11px] font-medium text-[#9A4A06]/75 leading-tight mt-0.5 truncate">
+                        Sobrepor horário, pausa ou após o fechamento
+                    </div>
                   </div>
-                  <ChevronRight size={16} className="text-[#B7620A] ml-auto shrink-0" />
-              </div>
+                  <ChevronRight size={16} className="text-[#9A4A06] ml-2 shrink-0" />
+              </button>
           </div>
         )}
 
@@ -3867,28 +3972,43 @@ const AgendaView: React.FC<{
                 <p className="text-sm text-white font-medium">Como deseja liberar este horário das <span className="font-bold text-white">{weeklyUnlockSlot}</span>?</p>
               </div>
               
-              <div className="space-y-3">
+              <div className="space-y-2.5">
                 <button 
+                  type="button"
+                  onClick={() => {
+                    const slotToSqueeze = weeklyUnlockSlot;
+                    setWeeklyUnlockSlot(null);
+                    onAddInSlot(selectedDate, slotToSqueeze, true);
+                  }}
+                  className="w-full min-h-[48px] px-4 py-2.5 bg-amber-600 hover:bg-amber-500 text-white rounded-2xl font-black uppercase tracking-wider text-[11px] shadow-lg shadow-amber-900/30 flex items-center justify-center gap-2 transition-all"
+                >
+                  <Zap size={15} className="fill-white shrink-0" />
+                  <span>Fazer Encaixe às {weeklyUnlockSlot}</span>
+                </button>
+                <button 
+                  type="button"
                   onClick={() => {
                     toggleSlotUnblock(selectedDate, weeklyUnlockSlot);
                     setWeeklyUnlockSlot(null);
                     onSuccess?.('Liberado apenas para hoje!');
                   }}
-                  className="w-full h-14 bg-surface/80 text-white rounded-2xl font-black uppercase tracking-widest text-[10px] hover:bg-surface transition-all"
+                  className="w-full h-12 bg-surface/80 text-white rounded-2xl font-black uppercase tracking-widest text-[10px] hover:bg-surface transition-all border border-white/10"
                 >
                   Liberar apenas para hoje
                 </button>
                 <button 
+                  type="button"
                   onClick={() => {
                     toggleWeeklyBreak(dayOfWeek, weeklyUnlockSlot);
                     setWeeklyUnlockSlot(null);
                     onSuccess?.('Removido do padrão semanal!');
                   }}
-                  className="w-full h-14 bg-secondary text-white rounded-2xl font-black uppercase tracking-widest text-[10px] shadow-lg shadow-secondary/20 hover:bg-secondary transition-all"
+                  className="w-full h-12 bg-secondary text-white rounded-2xl font-black uppercase tracking-widest text-[10px] shadow-lg shadow-secondary/20 hover:bg-secondary transition-all"
                 >
                   Remover do padrão semanal
                 </button>
                 <button 
+                  type="button"
                   onClick={() => setWeeklyUnlockSlot(null)}
                   className="w-full py-2 text-title font-black uppercase tracking-widest text-[9px] hover:text-white transition-colors"
                 >
@@ -4123,6 +4243,12 @@ const AgendaView: React.FC<{
                           <span className="text-[11px] font-semibold text-slate-300 bg-white/10 px-2 py-0.5 rounded-md">
                             {aptDur} min
                           </span>
+                          {!isAptCompleted && !isAptNoShow && isEncaixeApt(targetApt) && (
+                            <span className="inline-flex items-center gap-0.5 bg-amber-500/25 text-amber-200 border border-amber-400/45 text-[9px] font-black px-1.5 py-0.5 rounded-md uppercase tracking-wider">
+                              <Zap size={9} className="fill-amber-300 text-amber-300" />
+                              Encaixe
+                            </span>
+                          )}
                         </div>
                         <h3 className="text-base font-extrabold text-white truncate mt-1">
                           {capitalizeName(targetApt.clientName)}
@@ -4247,6 +4373,37 @@ const AgendaView: React.FC<{
                         </div>
                       </button>
                     </div>
+
+                    {/* Atalho direto de Encaixe no mesmo horário (para agendamentos em aberto) */}
+                    {!isAptCompleted && !isAptNoShow && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetDate = targetApt.date;
+                          const targetTime = targetApt.time;
+                          const targetStaffId = targetApt.staffId;
+                          setActiveMoreMenuAptId(null);
+                          setMoreMenuConfirmAction(null);
+                          onAddInSlot(targetDate, targetTime, true, targetStaffId);
+                        }}
+                        className="mt-2.5 w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 flex items-center justify-between gap-2.5 transition-all active:scale-[0.98]"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-lg bg-amber-500/25 text-amber-300 flex items-center justify-center shrink-0">
+                            <Zap size={16} className="fill-amber-300" />
+                          </div>
+                          <div className="min-w-0 text-left">
+                            <span className="text-xs font-extrabold text-amber-100 block truncate">
+                              Encaixar neste horário ({targetApt.time})
+                            </span>
+                            <span className="text-[10px] text-amber-200/80 block truncate">
+                              Adicionar outro cliente sobrepondo este horário
+                            </span>
+                          </div>
+                        </div>
+                        <ChevronRight size={16} className="text-amber-300 shrink-0" />
+                      </button>
+                    )}
 
                     {/* Divisor sutil + Linha inferior de ações de exceção/perigo em 2 colunas */}
                     {!isAptCompleted && !isAptNoShow && (
@@ -4519,14 +4676,16 @@ const AddCustomerModal: React.FC<{ onClose: () => void, onSuccess: (msg: string)
 const AddAppointmentModal: React.FC<{ 
   selectedDate: string; 
   selectedTime?: string; 
+  prefilledStaffId?: string;
   prefilledCustomer?: Customer | null;
   isExceptional?: boolean;
   editingAppointment?: Appointment | null;
   onClose: () => void;
-  onSuccess?: (savedTime?: string, isEdit?: boolean) => void;
+  onSuccess?: (savedTime?: string, isEdit?: boolean, isEncaixe?: boolean) => void;
 }> = ({
   selectedDate: initialDate,
   selectedTime: initialTime,
+  prefilledStaffId,
   prefilledCustomer,
   isExceptional = false,
   editingAppointment = null,
@@ -4580,12 +4739,16 @@ const AddAppointmentModal: React.FC<{
     if (!isAdmin) {
       return (currentStaff?.status === 'active' ? currentStaff.id : '') || myStaff?.id || '';
     }
+    if (prefilledStaffId) {
+      const prefilledMember = activeStaffMembers.find(s => s.id === prefilledStaffId || s.userId === prefilledStaffId);
+      if (prefilledMember) return prefilledMember.id;
+    }
     if (selectedStaffId && selectedStaffId !== 'all') {
       const selectedMember = activeStaffMembers.find(s => s.id === selectedStaffId || s.userId === selectedStaffId);
       if (selectedMember) return selectedMember.id;
     }
     return (currentStaff?.status === 'active' ? currentStaff.id : '') || myStaff?.id || activeStaffMembers[0]?.id || '';
-  }, [editingAppointment?.staffId, isAdmin, currentStaff, myStaff, selectedStaffId, activeStaffMembers]);
+  }, [editingAppointment?.staffId, prefilledStaffId, isAdmin, currentStaff, myStaff, selectedStaffId, activeStaffMembers]);
 
   // Resolver cliente inicial quando estamos editando um agendamento existente
   const initialResolvedCustomer = useMemo<Customer | null>(() => {
@@ -4634,6 +4797,13 @@ const AddAppointmentModal: React.FC<{
     return editingAppointment.observation.replace(/^\[EXCEPCIONAL\]\s*/i, '').trim();
   }, [editingAppointment?.observation]);
 
+  const [isEncaixeMode, setIsEncaixeMode] = useState<boolean>(() =>
+    Boolean(
+      editingAppointment
+        ? editingAppointment.isExceptional || editingAppointment.observation?.includes('[EXCEPCIONAL]')
+        : isExceptional
+    )
+  );
   const [searchTerm, setSearchTerm] = useState('');
   const [searchError, setSearchError] = useState<string | null>(null);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(initialResolvedCustomer);
@@ -4641,7 +4811,7 @@ const AddAppointmentModal: React.FC<{
   const [showDropdown, setShowDropdown] = useState(false);
   const [isDateTimeExpanded, setIsDateTimeExpanded] = useState<boolean>(() => {
     if (editingAppointment) return false;
-    return !initialTime || isExceptional;
+    return !initialTime;
   });
   const [showObservation, setShowObservation] = useState<boolean>(() => Boolean(cleanInitialObs));
 
@@ -4651,9 +4821,11 @@ const AddAppointmentModal: React.FC<{
     date: editingAppointment?.date || initialDate,
     time: editingAppointment?.time
       ? normalizeTime(editingAppointment.time)
+      : initialTime
+      ? normalizeTime(initialTime)
       : isExceptional
       ? getRoundedCurrentTime()
-      : initialTime || '',
+      : '',
     serviceIds: initialServiceIds,
     observation: cleanInitialObs,
     staffId: initialStaffId
@@ -4934,14 +5106,41 @@ const AddAppointmentModal: React.FC<{
     [generatedSlots, isSlotPast]
   );
 
+  const parseModalTimeToMinutes = useCallback((timeStr: string) => {
+    const [h, m] = normalizeTime(timeStr).split(':').map(Number);
+    return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  }, []);
+
+  const exceedsMidnight = useMemo(() => {
+    if (!formData.time) return false;
+    const startMin = parseModalTimeToMinutes(formData.time);
+    return startMin + effectiveDuration > 24 * 60;
+  }, [formData.time, effectiveDuration, parseModalTimeToMinutes]);
+
+  const overlappingAppointments = useMemo(() => {
+    if (!formData.time) return [];
+    const startMin = parseModalTimeToMinutes(formData.time);
+    const endMin = startMin + effectiveDuration;
+    return appointments.filter(a => {
+      if (editingAppointment?.id && a.id === editingAppointment.id) return false;
+      if (a.date !== formData.date) return false;
+      if (a.status === 'cancelled' || a.status === 'no-show') return false;
+      if (effectiveStaffId && a.staffId && a.staffId !== effectiveStaffId) return false;
+      const aStart = parseModalTimeToMinutes(a.time);
+      const aEnd = aStart + (a.duration || 30);
+      return startMin < aEnd && endMin > aStart;
+    });
+  }, [appointments, editingAppointment?.id, formData.date, formData.time, effectiveDuration, effectiveStaffId, parseModalTimeToMinutes]);
+
   const isSelectedTimeAvailable = useMemo(() => {
     if (!formData.time) return false;
-    if (isExceptional) {
-      return !isWithinRegularHours;
+    if (exceedsMidnight) return false;
+    if (isEncaixeMode) {
+      return true;
     }
     if (isSlotPast(formData.time)) return false;
     return isSlotAvailableForDuration(formData.time, effectiveDuration);
-  }, [formData.time, isExceptional, isWithinRegularHours, isSlotPast, isSlotAvailableForDuration, effectiveDuration]);
+  }, [formData.time, exceedsMidnight, isEncaixeMode, isSlotPast, isSlotAvailableForDuration, effectiveDuration]);
 
   // Validation states for Smart CTA
   const phoneDigits = (formData.phone || '').replace(/\D/g, '');
@@ -4978,11 +5177,15 @@ const AddAppointmentModal: React.FC<{
 
     if (!formData.time || !isSelectedTimeAvailable) {
       setIsDateTimeExpanded(true);
-      setSubmitError(
-        formData.time
-          ? `O horário ${formData.time} não comporta ${effectiveDuration} min contínuos livres. Escolha outro horário.`
-          : 'Selecione um horário disponível.'
-      );
+      if (exceedsMidnight) {
+        setSubmitError('O horário somado à duração ultrapassa a meia-noite (00:00). Escolha um horário anterior.');
+      } else {
+        setSubmitError(
+          formData.time
+            ? `O horário ${formData.time} não comporta ${effectiveDuration} min contínuos livres. Escolha outro horário ou ative o Modo Encaixe.`
+            : 'Selecione um horário disponível.'
+        );
+      }
       return;
     }
 
@@ -5007,9 +5210,7 @@ const AddAppointmentModal: React.FC<{
       const finalClientName = capitalizeName(formData.name.trim());
       const finalPhone = phoneDigits.length > 0 ? formData.phone : '';
       const finalServiceStr = selectedServices.map(s => s.name).join(', ');
-      const finalObs = isExceptional
-        ? `[EXCEPCIONAL] ${formData.observation.trim()}`.trim()
-        : formData.observation.trim();
+      const finalObs = formData.observation.trim();
 
       if (isEditing && editingAppointment) {
         await updateAppointment(editingAppointment.id, {
@@ -5021,7 +5222,8 @@ const AddAppointmentModal: React.FC<{
           service: finalServiceStr,
           price: totalPrice,
           duration: totalDuration,
-          observation: finalObs
+          observation: finalObs,
+          isExceptional: isEncaixeMode
         });
       } else {
         await addAppointment(
@@ -5036,11 +5238,12 @@ const AddAppointmentModal: React.FC<{
             service: finalServiceStr,
             price: totalPrice,
             duration: totalDuration,
-            observation: formData.observation.trim(),
+            observation: finalObs,
             status: 'pending',
+            isExceptional: isEncaixeMode,
             createdAt: Date.now()
           },
-          isExceptional,
+          isEncaixeMode,
           formData.serviceIds
         );
       }
@@ -5061,7 +5264,7 @@ const AddAppointmentModal: React.FC<{
 
       const savedTime = normalizeTime(formData.time);
       onClose();
-      onSuccess?.(savedTime, isEditing);
+      onSuccess?.(savedTime, isEditing, isEncaixeMode);
     } catch (err: any) {
       console.error('[AppointmentModal] Erro ao salvar agendamento:', err);
       setSubmitError(err?.message || 'Erro ao processar agendamento.');
@@ -5090,30 +5293,39 @@ const AddAppointmentModal: React.FC<{
         className="fixed inset-x-0 bottom-0 z-[355] w-full max-w-md mx-auto h-[92dvh] max-h-[92dvh] rounded-t-3xl bg-[#0F1E35] border-t border-white/10 flex flex-col overflow-hidden shadow-2xl"
       >
         {/* 1. HEADER FIXO (shrink-0) */}
-        <header className="shrink-0 px-4 pt-2.5 pb-3 border-b border-white/10 bg-[#0F1E35]">
+        <header className={`shrink-0 px-4 pt-2.5 pb-3 border-b transition-colors duration-200 ${
+          isEncaixeMode ? 'border-amber-500/30 bg-[#1B181E]' : 'border-white/10 bg-[#0F1E35]'
+        }`}>
           <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-2.5" />
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              {isEditing ? (
+              {isEncaixeMode ? (
+                <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+                  <Zap size={16} className="fill-amber-300" />
+                </div>
+              ) : isEditing ? (
                 <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
                   <Edit3 size={16} />
-                </div>
-              ) : isExceptional ? (
-                <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
-                  <Zap size={16} className="fill-amber-400" />
                 </div>
               ) : (
                 <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
                   <Calendar size={16} />
                 </div>
               )}
-              <h2 className="text-base font-extrabold text-white tracking-tight truncate">
-                {isEditing
-                  ? 'Editar Agendamento'
-                  : isExceptional
-                  ? 'Agendamento Excepcional'
-                  : 'Novo Agendamento'}
-              </h2>
+              <div className="min-w-0">
+                <h2 className="text-base font-extrabold text-white tracking-tight truncate leading-tight">
+                  {isEditing
+                    ? (isEncaixeMode ? 'Editar Encaixe' : 'Editar Agendamento')
+                    : isEncaixeMode
+                    ? 'Novo Encaixe'
+                    : 'Novo Agendamento'}
+                </h2>
+                {isEncaixeMode && (
+                  <p className="text-[10px] font-bold text-amber-300/90 leading-tight truncate">
+                    Sobreposição e fora do expediente liberados
+                  </p>
+                )}
+              </div>
             </div>
             <button
               type="button"
@@ -5129,29 +5341,23 @@ const AddAppointmentModal: React.FC<{
         {/* 2. CORPO ROLÁVEL (flex-1 overflow-y-auto px-4 py-3 space-y-4) */}
         <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0 overflow-hidden">
           <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4 overscroll-contain">
-            {/* Aviso de Agendamento Excepcional */}
-            {isExceptional && (
-              <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-400/30 flex items-start gap-2.5">
-                <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" />
-                <p className="text-xs font-medium text-amber-200 leading-snug">
-                  Encaixe fora do expediente padrão. Insira o horário manualmente.
-                </p>
-              </div>
-            )}
-
-            {/* SEÇÃO 1: PÍLULA RESUMO COMPACTA DE DATA E HORÁRIO (Colapsada por Padrão) */}
-            <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-3 space-y-3">
+            {/* SEÇÃO 1: PÍLULA RESUMO COMPACTA DE DATA E HORÁRIO + INTERRUPTOR MODO ENCAIXE */}
+            <div className={`rounded-2xl border p-3 space-y-3 transition-colors duration-200 ${
+              isEncaixeMode
+                ? 'bg-[#3C2415]/45 border-amber-500/40'
+                : 'bg-white/[0.04] border-white/10'
+            }`}>
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="text-sm shrink-0">📅</span>
                   <div className="min-w-0">
                     <p className="text-xs font-extrabold text-white truncate">
                       {formatCompactDateLabel(formData.date)}{' '}
-                      <span className="text-amber-400">
+                      <span className="text-amber-400 tabular-nums">
                         • {formData.time ? `${formData.time} – ${computedEndTime}` : 'Escolha o horário'}
                       </span>
                     </p>
-                    <p className="text-[11px] text-slate-400 font-medium">
+                    <p className="text-[11px] text-slate-300/80 font-medium">
                       Duração estimada: {effectiveDuration} min
                     </p>
                   </div>
@@ -5165,26 +5371,109 @@ const AddAppointmentModal: React.FC<{
                 </button>
               </div>
 
-              {/* Alerta em Tempo Real de Conflito de Duração Contínua (Anti-Overbooking) */}
-              {!isExceptional && formData.time && !isSelectedTimeAvailable && (
-                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-start gap-2">
-                  <AlertTriangle size={15} className="text-rose-400 shrink-0 mt-0.5" />
-                  <p className="text-[11px] font-semibold text-rose-200 leading-snug">
-                    O horário <strong>{formData.time}</strong> não possui <strong>{effectiveDuration} min</strong> livres contínuos (colide com outro cliente, bloqueio ou fim do expediente). Escolha outro horário abaixo.
+              {/* Switch Ergonômico: Modo Encaixe (min-h 48px) */}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isEncaixeMode}
+                onClick={() => {
+                  const nextMode = !isEncaixeMode;
+                  setIsEncaixeMode(nextMode);
+                  setSubmitError(null);
+                  if (nextMode && !formData.time) {
+                    setFormData(prev => ({ ...prev, time: getRoundedCurrentTime() }));
+                  }
+                }}
+                className={`w-full min-h-[50px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2.5 text-left transition-colors duration-200 active:scale-[0.99] ${
+                  isEncaixeMode
+                    ? 'bg-amber-500/15 border-amber-400/45'
+                    : 'bg-white/[0.03] hover:bg-white/[0.06] border-white/10'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition-colors ${
+                    isEncaixeMode
+                      ? 'bg-amber-500/25 text-amber-300'
+                      : 'bg-white/5 text-slate-400'
+                  }`}>
+                    <Zap size={16} className={isEncaixeMode ? 'fill-amber-300' : ''} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <span className={`text-xs font-extrabold block leading-tight ${isEncaixeMode ? 'text-amber-100' : 'text-white'}`}>
+                      Modo Encaixe
+                    </span>
+                    <span className={`text-[10px] font-medium block leading-snug mt-0.5 ${isEncaixeMode ? 'text-amber-200/85' : 'text-slate-400'}`}>
+                      {isEncaixeMode
+                        ? 'Ignora choques e expediente • Reserva o horário no link público'
+                        : 'Ative para sobrepor clientes, pausas ou fora do expediente'}
+                    </span>
+                  </div>
+                </div>
+                <div
+                  className={`w-11 h-6 rounded-full p-0.5 flex items-center shrink-0 transition-colors duration-200 ${
+                    isEncaixeMode ? 'bg-amber-500' : 'bg-white/15'
+                  }`}
+                >
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                      isEncaixeMode ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </div>
+              </button>
+
+              {/* Aviso Informativo de Sobreposição no Modo Encaixe (não bloqueante) */}
+              {isEncaixeMode && formData.time && !exceedsMidnight && overlappingAppointments.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-400/35 flex items-start gap-2">
+                  <Zap size={14} className="text-amber-300 fill-amber-300 shrink-0 mt-0.5" />
+                  <p className="text-[11px] font-semibold text-amber-100 leading-snug">
+                    Encaixe sobreposto: coincide com{' '}
+                    <strong>
+                      {overlappingAppointments
+                        .slice(0, 2)
+                        .map(a => `${capitalizeName(a.clientName)} (${a.time})`)
+                        .join(' e ')}
+                      {overlappingAppointments.length > 2 ? ` +${overlappingAppointments.length - 2}` : ''}
+                    </strong>
+                    . Os cards aparecerão empilhados na agenda.
                   </p>
                 </div>
               )}
 
-              {isExceptional && isWithinRegularHours && (
+              {/* Alerta de Limite de Meia-Noite */}
+              {formData.time && exceedsMidnight && (
                 <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-start gap-2">
                   <XCircle size={15} className="text-rose-400 shrink-0 mt-0.5" />
                   <p className="text-[11px] font-semibold text-rose-200 leading-snug">
-                    Este horário faz parte do expediente normal. Escolha um horário fora do expediente.
+                    Este horário com duração de <strong>{effectiveDuration} min</strong> ultrapassa a meia-noite (00:00). Escolha um horário anterior.
                   </p>
                 </div>
               )}
 
-              {/* Seletor Expandido: Data + Grade de Horários em 4 Colunas (Sem Scroll Horizontal) */}
+              {/* Alerta em Tempo Real de Conflito de Duração Contínua (com atalho 1-toque para Modo Encaixe) */}
+              {!isEncaixeMode && formData.time && !exceedsMidnight && !isSelectedTimeAvailable && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle size={15} className="text-rose-400 shrink-0 mt-0.5" />
+                    <p className="text-[11px] font-semibold text-rose-200 leading-snug">
+                      O horário <strong>{formData.time}</strong> não possui <strong>{effectiveDuration} min</strong> livres contínuos (colide com outro cliente, bloqueio ou fim do expediente).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEncaixeMode(true);
+                      setSubmitError(null);
+                    }}
+                    className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-200 text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Zap size={13} className="fill-amber-300 text-amber-300" />
+                    <span>Ativar Modo Encaixe para {formData.time}</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Seletor Expandido: Data + Horário Manual (Encaixe) + Grade de Horários em 4 Colunas */}
               {isDateTimeExpanded && (
                 <div className="pt-2 border-t border-white/10 space-y-3">
                   <div>
@@ -5209,11 +5498,16 @@ const AddAppointmentModal: React.FC<{
                     </div>
                   </div>
 
-                  {isExceptional ? (
+                  {isEncaixeMode && (
                     <div>
-                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300 block mb-1.5">
-                        Horário Manual (Fora do Expediente)
-                      </label>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-[11px] font-bold uppercase tracking-wider text-amber-200">
+                          Horário Livre (Qualquer Horário)
+                        </label>
+                        <span className="text-[10px] text-amber-300/80 font-semibold">
+                          Ex: 14:15 ou 20:30
+                        </span>
+                      </div>
                       <input
                         type="time"
                         value={formData.time}
@@ -5221,55 +5515,67 @@ const AddAppointmentModal: React.FC<{
                           setFormData(prev => ({ ...prev, time: e.target.value }));
                           setSubmitError(null);
                         }}
-                        className="w-full h-11 bg-white/5 border border-white/15 text-white rounded-xl px-3.5 text-sm font-bold focus:outline-none focus:border-amber-400"
+                        className="w-full h-11 bg-amber-950/40 border border-amber-400/40 text-white rounded-xl px-3.5 text-sm font-bold focus:outline-none focus:border-amber-300"
                       />
                     </div>
-                  ) : (
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                          Horários Disponíveis ({effectiveDuration} min)
-                        </label>
-                        <span className="text-[10px] text-slate-400 font-semibold">
-                          Toque para escolher
-                        </span>
-                      </div>
-
-                      {visibleTimeSlots.length === 0 ? (
-                        <div className="p-3 rounded-xl bg-white/5 border border-white/10 text-center text-xs text-slate-400 font-medium">
-                          Nenhum horário disponível nesta data.
-                        </div>
-                      ) : (
-                        <div className="grid grid-cols-4 gap-2 max-h-48 overflow-y-auto pr-0.5">
-                          {visibleTimeSlots.map(slot => {
-                            const available = isSlotAvailableForDuration(slot, effectiveDuration);
-                            const isSelected = normalizeTime(formData.time) === normalizeTime(slot);
-                            return (
-                              <button
-                                key={slot}
-                                type="button"
-                                disabled={!available}
-                                onClick={() => {
-                                  setFormData(prev => ({ ...prev, time: slot }));
-                                  setSubmitError(null);
-                                  setIsDateTimeExpanded(false);
-                                }}
-                                className={`min-h-[42px] rounded-xl text-xs font-bold transition-all flex items-center justify-center ${
-                                  isSelected && available
-                                    ? 'bg-amber-500 text-slate-950 border border-amber-300 font-black shadow-md shadow-amber-500/20'
-                                    : !available
-                                    ? 'bg-white/[0.02] border border-white/5 text-slate-600 line-through opacity-45 cursor-not-allowed'
-                                    : 'bg-white/5 border border-white/10 text-slate-200 hover:bg-white/10 active:scale-95'
-                                }`}
-                              >
-                                {slot}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
                   )}
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                        {isEncaixeMode
+                          ? 'Ou toque em um horário da grade'
+                          : `Horários Disponíveis (${effectiveDuration} min)`}
+                      </label>
+                      <span className="text-[10px] text-slate-400 font-semibold">
+                        Toque para escolher
+                      </span>
+                    </div>
+
+                    {(isEncaixeMode ? generatedSlots : visibleTimeSlots).length === 0 ? (
+                      <div className="p-3 rounded-xl bg-white/5 border border-white/10 text-center text-xs text-slate-400 font-medium">
+                        {isEncaixeMode
+                          ? 'Dia sem grade fixa — use o campo de horário livre acima.'
+                          : 'Nenhum horário disponível nesta data.'}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-4 gap-2 max-h-48 overflow-y-auto pr-0.5">
+                        {(isEncaixeMode ? generatedSlots : visibleTimeSlots).map(slot => {
+                          const available = isSlotAvailableForDuration(slot, effectiveDuration);
+                          const isSelected = normalizeTime(formData.time) === normalizeTime(slot);
+                          const isDisabled = !isEncaixeMode && !available;
+                          return (
+                            <button
+                              key={slot}
+                              type="button"
+                              disabled={isDisabled}
+                              onClick={() => {
+                                setFormData(prev => ({ ...prev, time: slot }));
+                                setSubmitError(null);
+                                setIsDateTimeExpanded(false);
+                              }}
+                              className={`min-h-[42px] rounded-xl text-xs font-bold transition-all flex flex-col items-center justify-center leading-tight tabular-nums ${
+                                isSelected && (!isDisabled)
+                                  ? 'bg-amber-500 text-slate-950 border border-amber-300 font-black shadow-md shadow-amber-500/20'
+                                  : isDisabled
+                                  ? 'bg-white/[0.02] border border-white/5 text-slate-600 line-through opacity-45 cursor-not-allowed'
+                                  : isEncaixeMode && !available
+                                  ? 'bg-amber-500/10 border border-amber-500/35 text-amber-200 hover:bg-amber-500/20 active:scale-95'
+                                  : 'bg-white/5 border border-white/10 text-slate-200 hover:bg-white/10 active:scale-95'
+                              }`}
+                            >
+                              <span>{slot}</span>
+                              {isEncaixeMode && !available && (
+                                <span className={`text-[8px] font-black uppercase tracking-tight ${isSelected ? 'text-slate-900' : 'text-amber-300/80'}`}>
+                                  Ocup.
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -5651,7 +5957,9 @@ const AddAppointmentModal: React.FC<{
           </div>
 
           {/* 3. RODAPÉ FIXO (shrink-0 p-4 border-t border-white/10 bg-[#0F1E35]) */}
-          <footer className="shrink-0 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-white/10 bg-[#0F1E35]">
+          <footer className={`shrink-0 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t transition-colors duration-200 ${
+            isEncaixeMode ? 'border-amber-500/30 bg-[#1B181E]' : 'border-white/10 bg-[#0F1E35]'
+          }`}>
             {submitError && (
               <p className="text-rose-400 text-xs font-bold text-center mb-2.5 leading-snug">
                 {submitError}
@@ -5662,16 +5970,28 @@ const AddAppointmentModal: React.FC<{
               disabled={!canSubmit}
               className={`w-full min-h-[50px] px-4 rounded-2xl text-sm font-black tracking-tight flex items-center justify-center gap-2 transition-all ${
                 canSubmit
-                  ? 'bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-lg shadow-amber-500/25 active:scale-[0.98]'
+                  ? isEncaixeMode
+                    ? 'bg-gradient-to-r from-[#D97706] to-[#B45309] hover:from-[#F59E0B] hover:to-[#D97706] text-white shadow-lg shadow-amber-900/40 active:scale-[0.98]'
+                    : 'bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-lg shadow-amber-500/25 active:scale-[0.98]'
                   : 'bg-white/10 text-slate-300 border border-white/10 opacity-40 cursor-not-allowed'
               }`}
             >
               {isSubmitting ? (
                 <span>Salvando...</span>
               ) : canSubmit ? (
-                <span className="truncate">
-                  {isEditing ? 'Salvar alterações' : 'Confirmar'} • {formData.time}–{computedEndTime} • {formatCurrency(totalPrice)}
-                </span>
+                <>
+                  {isEncaixeMode && <Zap size={15} className="fill-white shrink-0" />}
+                  <span className="truncate">
+                    {isEditing
+                      ? (isEncaixeMode ? 'Salvar Encaixe' : 'Salvar alterações')
+                      : isEncaixeMode
+                      ? 'Confirmar Encaixe'
+                      : 'Confirmar'}{' '}
+                    • {formData.time}–{computedEndTime} • {formatCurrency(totalPrice)}
+                  </span>
+                </>
+              ) : exceedsMidnight ? (
+                <span>Ultrapassa meia-noite (00:00)</span>
               ) : formData.time && hasValidServices && !isSelectedTimeAvailable ? (
                 <span>Horário indisponível ({effectiveDuration} min)</span>
               ) : (

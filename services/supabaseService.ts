@@ -1534,6 +1534,7 @@ export const supabaseService = {
     date: string;
     time: string;
     observation?: string;
+    isExceptional?: boolean;
   }): Promise<Appointment> {
     const isUuid = (value: string) =>
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
@@ -1549,7 +1550,7 @@ export const supabaseService = {
     const cleanDigits = (params.clientPhone || '').replace(/\D/g, '');
     const rpcPhone = cleanDigits.length >= 8 ? cleanDigits : '00000000000';
 
-    const { data, error } = await supabase.rpc('create_my_appointment', {
+    const rpcPayload: Record<string, any> = {
       p_barbershop_id: params.barbershopId,
       p_client_name: params.clientName.trim(),
       p_client_phone: rpcPhone,
@@ -1557,10 +1558,28 @@ export const supabaseService = {
       p_date: params.date,
       p_time: normalizeTime(params.time),
       p_observation: params.observation ? params.observation.trim() : null
-    });
+    };
+
+    if (params.isExceptional) {
+      rpcPayload.p_is_exceptional = true;
+    }
+
+    const { data, error } = await supabase.rpc('create_my_appointment', rpcPayload);
 
     if (error) {
       console.error("[createMyAppointment] Erro da RPC create_my_appointment:", error);
+      const errMsg = String(error.message || '');
+      if (
+        params.isExceptional &&
+        (error.code === 'PGRST202' ||
+          errMsg.includes('Could not find the function') ||
+          errMsg.includes('SLOT_OCCUPIED') ||
+          errMsg.includes('Acesso negado'))
+      ) {
+        throw new Error(
+          'Para liberar encaixes para profissionais e sobreposição de horários, execute a migração SQL do Modo Encaixe no Supabase.'
+        );
+      }
       throw error;
     }
 
@@ -1590,6 +1609,9 @@ export const supabaseService = {
       duration: Number(rawApt.duration),
       status: (rawApt.status === 'confirmed' ? 'pending' : rawApt.status) || 'pending',
       observation: rawApt.observation,
+      isExceptional: Boolean(rawApt.is_exceptional ?? params.isExceptional),
+      exceptionalBy: rawApt.exceptional_by ?? null,
+      exceptionalAt: rawApt.exceptional_at ?? null,
       createdAt: rawApt.created_at ? new Date(rawApt.created_at).getTime() : Date.now()
     } as Appointment;
   },

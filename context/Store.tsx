@@ -1646,11 +1646,9 @@ export const AppProvider: React.FC<{
       throw new Error("Horário inválido");
     }
 
-    // 2. Exceptional handling
-    let finalObservation = apt.observation || '';
-    if (isExceptional && !finalObservation.startsWith('[EXCEPCIONAL]')) {
-      finalObservation = `[EXCEPCIONAL] ${finalObservation}`.trim();
-    }
+    // 2. Modo Encaixe / Excepcional (sem poluir observação com prefixo legado)
+    const effectiveIsExceptional = Boolean(isExceptional || apt.isExceptional);
+    const finalObservation = (apt.observation || '').replace(/^\[EXCEPCIONAL\]\s*/i, '').trim();
 
     const resolvedTenantId = apt.tenantId || activeBarbershopId || activeTenant?.id || '';
     const currentUserId = sessionRef.current?.user?.id;
@@ -1688,72 +1686,85 @@ export const AppProvider: React.FC<{
       tenantId: resolvedTenantId,
       staffId: effectiveStaffId,
       userId: currentUserId || '',
-      isExceptional: !!isExceptional || !!apt.isExceptional
+      isExceptional: effectiveIsExceptional
     };
 
-    // 3. Conflict validation (strictly scoped by staffId)
-    const isConflict = appointmentsRef.current.some(a => 
-      a.date === finalApt.date && 
-      a.time === finalApt.time && 
-      a.staffId === finalApt.staffId &&
-      a.status !== 'cancelled' &&
-      a.status !== 'no-show' &&
-      a.id !== finalApt.id
-    );
+    // 3. Validação local de conflito (ignorada apenas quando Modo Encaixe está ativo)
+    if (!effectiveIsExceptional) {
+      const isConflict = appointmentsRef.current.some(a => 
+        a.date === finalApt.date && 
+        a.time === finalApt.time && 
+        a.staffId === finalApt.staffId &&
+        a.status !== 'cancelled' &&
+        a.status !== 'no-show' &&
+        a.id !== finalApt.id
+      );
 
-    if (isConflict) {
-      throw new Error("Este horário já está ocupado por outro agendamento.");
+      if (isConflict) {
+        throw new Error("Este horário já está ocupado por outro agendamento. Ative o Modo Encaixe para sobrepor.");
+      }
     }
 
     let savedApt: Appointment;
 
-    if (isStaff) {
-      // Para staff: criação EXCLUSIVA via RPC create_my_appointment no backend
-      let targetServiceIds: string[] = (serviceIds || []).filter(isUuid);
-      if (targetServiceIds.length === 0) {
-        const aptServiceNames = (apt.service || '').split('+').map(s => s.trim().toLowerCase());
-        targetServiceIds = services
-          .filter(s => aptServiceNames.some(name => s.name.toLowerCase().includes(name) || name.includes(s.name.toLowerCase())))
-          .map(s => s.id)
-          .filter(isUuid);
-      }
-
-      if (targetServiceIds.length === 0) {
-        const validServices = services.map(s => s.id).filter(isUuid);
-        if (validServices.length > 0) {
-          targetServiceIds = [validServices[0]];
+    try {
+      if (isStaff) {
+        // Para staff: criação EXCLUSIVA via RPC create_my_appointment no backend
+        let targetServiceIds: string[] = (serviceIds || []).filter(isUuid);
+        if (targetServiceIds.length === 0) {
+          const aptServiceNames = (apt.service || '').split(/[,+]/).map(s => s.trim().toLowerCase());
+          targetServiceIds = services
+            .filter(s => aptServiceNames.some(name => s.name.toLowerCase().includes(name) || name.includes(s.name.toLowerCase())))
+            .map(s => s.id)
+            .filter(isUuid);
         }
-      }
 
-      if (targetServiceIds.length === 0 && resolvedTenantId) {
-        try {
-          const remoteServices = await supabaseService.getServices(resolvedTenantId);
-          const validRemote = (remoteServices || []).map(s => s.id).filter(isUuid);
-          if (validRemote.length > 0) {
-            targetServiceIds = [validRemote[0]];
-            setServices(remoteServices);
+        if (targetServiceIds.length === 0) {
+          const validServices = services.map(s => s.id).filter(isUuid);
+          if (validServices.length > 0) {
+            targetServiceIds = [validServices[0]];
           }
-        } catch (srvErr) {
-          console.warn('[addAppointment] Aviso ao carregar serviços remotos:', srvErr);
         }
-      }
 
-      if (targetServiceIds.length === 0) {
-        throw new Error("Nenhum serviço válido identificado. Cadastre ao menos um serviço para a barbearia.");
-      }
+        if (targetServiceIds.length === 0 && resolvedTenantId) {
+          try {
+            const remoteServices = await supabaseService.getServices(resolvedTenantId);
+            const validRemote = (remoteServices || []).map(s => s.id).filter(isUuid);
+            if (validRemote.length > 0) {
+              targetServiceIds = [validRemote[0]];
+              setServices(remoteServices);
+            }
+          } catch (srvErr) {
+            console.warn('[addAppointment] Aviso ao carregar serviços remotos:', srvErr);
+          }
+        }
 
-      savedApt = await supabaseService.createMyAppointment({
-        barbershopId: resolvedTenantId,
-        clientName: finalApt.clientName,
-        clientPhone: finalApt.phone,
-        serviceIds: targetServiceIds,
-        date: finalApt.date,
-        time: finalApt.time,
-        observation: finalObservation
-      });
-    } else {
-      // Para admin / owner
-      savedApt = await supabaseService.saveAppointment(finalApt, resolvedTenantId);
+        if (targetServiceIds.length === 0) {
+          throw new Error("Nenhum serviço válido identificado. Cadastre ao menos um serviço para a barbearia.");
+        }
+
+        savedApt = await supabaseService.createMyAppointment({
+          barbershopId: resolvedTenantId,
+          clientName: finalApt.clientName,
+          clientPhone: finalApt.phone,
+          serviceIds: targetServiceIds,
+          date: finalApt.date,
+          time: finalApt.time,
+          observation: finalObservation,
+          isExceptional: effectiveIsExceptional
+        });
+      } else {
+        // Para admin / owner
+        savedApt = await supabaseService.saveAppointment(finalApt, resolvedTenantId);
+      }
+    } catch (saveErr: any) {
+      const msg = String(saveErr?.message || '');
+      if (effectiveIsExceptional && msg.includes('SLOT_OCCUPIED')) {
+        throw new Error(
+          'O banco de dados ainda está bloqueando encaixes sobrepostos. Execute a migração SQL do Modo Encaixe no Supabase para liberar sobreposições.'
+        );
+      }
+      throw saveErr;
     }
 
     if (!savedApt?.id || !isUuid(savedApt.id)) {
@@ -1800,20 +1811,7 @@ export const AppProvider: React.FC<{
     // Mark this date to skip the next fetch to avoid race conditions
     skipNextFetchRef.current[normalizedSavedApt.date] = true;
 
-    // Optional: Add to unblocked_slots for consistency if exceptional
-    if (isExceptional) {
-      setUnblockedSlots(prev => {
-        const dateSlots = prev[normalizedSavedApt.date] || [];
-        if (!dateSlots.includes(normalizedSavedApt.time)) {
-          const next = { ...prev, [normalizedSavedApt.date]: [...dateSlots, normalizedSavedApt.time] };
-          if (isSupabaseConfigured()) {
-            supabaseService.saveUnblockedSlot(normalizedSavedApt.date, normalizedSavedApt.time, true).catch(console.error);
-          }
-          return next;
-        }
-        return prev;
-      });
-    }
+    // Nota de integridade: Encaixes NÃO gravam em unblocked_slots para não liberar pausas/bloqueios ao agendamento público.
 
     // Quando o Supabase está configurado, a trigger trg_notify_appointment_events no banco já cria a notificação atomicamente (e o Realtime / fallback sincroniza 1 única vez).
     // Só criamos manualmente no frontend em modo offline / localStorage.
@@ -1826,7 +1824,7 @@ export const AppProvider: React.FC<{
           await addNotification({
             tenantId: resolvedTenantId,
             staffId: normalizedSavedApt.staffId || null,
-            title: 'Novo agendamento',
+            title: normalizedSavedApt.isExceptional ? 'Novo encaixe' : 'Novo agendamento',
             message: `${normalizedSavedApt.clientName} agendou ${normalizedSavedApt.service} para ${formattedDate} às ${normalizedSavedApt.time} (${staffName})`,
             type: 'new_appointment',
             priority: 'medium',
@@ -1856,12 +1854,18 @@ export const AppProvider: React.FC<{
 
   const updateAppointment = useCallback(async (id: string, updates: Partial<Appointment>) => {
     const existingApt = appointmentsRef.current.find(a => a.id === id);
+    const cleanedUpdates: Partial<Appointment> = {
+      ...updates,
+      ...(typeof updates.observation === 'string'
+        ? { observation: updates.observation.replace(/^\[EXCEPCIONAL\]\s*/i, '').trim() }
+        : {})
+    };
     const mergedApt: Appointment | undefined = existingApt
-      ? normalizeAppointment({ ...existingApt, ...updates })
+      ? normalizeAppointment({ ...existingApt, ...cleanedUpdates })
       : undefined;
 
     setAppointments(prev =>
-      prev.map(apt => (apt.id === id ? normalizeAppointment({ ...apt, ...updates }) : apt))
+      prev.map(apt => (apt.id === id ? normalizeAppointment({ ...apt, ...cleanedUpdates }) : apt))
     );
 
     if (mergedApt) {
@@ -1903,8 +1907,17 @@ export const AppProvider: React.FC<{
           });
           setAppointments(prev => prev.map(a => (a.id === id ? normalizedSavedApt : a)));
         }
-      } catch (e) {
+      } catch (e: any) {
         console.error("Supabase sync error", e);
+        if (existingApt) {
+          setAppointments(prev => prev.map(a => (a.id === id ? existingApt : a)));
+        }
+        const msg = String(e?.message || '');
+        if (mergedApt.isExceptional && msg.includes('SLOT_OCCUPIED')) {
+          throw new Error(
+            'O banco de dados ainda está bloqueando encaixes sobrepostos. Execute a migração SQL do Modo Encaixe no Supabase para liberar sobreposições.'
+          );
+        }
         throw e;
       }
     }
